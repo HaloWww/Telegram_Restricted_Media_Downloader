@@ -8,6 +8,7 @@ import sys
 import csv
 import base64
 import datetime
+from itertools import islice
 
 from io import BytesIO
 from typing import Union, Callable
@@ -181,7 +182,7 @@ class StatisticalTable:
                 except ZeroDivisionError:
                     rate = 0
                 complete_rate = f'{complete_num}/{member_num}[{rate}%]'
-                file_names: Union[set, str] = info.get('file_name', set())
+                file_names = set(info.get('file_name', ()))
                 error_msg = info.get('error_msg')
                 if not error_msg:
                     error_info = ''
@@ -376,17 +377,15 @@ class StatisticalTable:
         except Exception as e:
             log.error(f'打印代理配置表时出错,{_t(KeyWord.REASON)}:"{e}"')
         try:
-            # 展示链接内容表格。
-            with open(file=app.links, mode='r', encoding='UTF-8') as _:
-                res: list = [content.strip() for content in _.readlines() if content.strip()]
+            res = []
+            if console.is_terminal and isinstance(app.links, str) and app.links.endswith('.txt'):
+                with open(app.links, encoding='utf-8-sig') as source:
+                    res = list(islice((line.strip() for line in source if line.strip()), 21))
             if res:
-                format_res: list = []
-                for i in enumerate(res, start=1):
-                    format_res.append(list(i))
                 link_table = PanelTable(
-                    title='链接内容',
+                    title='链接内容（前 20 条）' if len(res) > 20 else '链接内容',
                     header=('编号', '链接'),
-                    data=format_res
+                    data=list(enumerate(res[:20], start=1))
                 )
                 link_table.print_meta()
         except FileNotFoundError:
@@ -438,6 +437,7 @@ class StatisticalTable:
                 'temp_directory': app.temp_directory,
                 'bot_admin_users': app.bot_admin_users,
                 'bot_allowed_users': app.bot_allowed_users,
+                'download_file_mode': f'{app.download_file_mode:04o}',
                 'memory_download_limit': app.memory_download_limit,
                 'video_filename_default_mode': app.video_filename_default_mode,
                 'video_filename_prompt_timeout': app.video_filename_prompt_timeout,
@@ -458,6 +458,7 @@ class StatisticalTable:
                 ['缓存目录', app.temp_directory],
                 ['机器人管理员用户数', len(app.bot_admin_users)],
                 ['机器人普通用户数', len(app.bot_allowed_users)],
+                ['下载文件权限', f'{app.download_file_mode:04o}'],
                 ['内存下载上限(MB)', app.memory_download_limit],
                 ['视频命名默认逻辑', app.video_filename_default_mode],
                 ['视频命名选择超时(秒)', app.video_filename_prompt_timeout],
@@ -691,9 +692,6 @@ class ProgressBar:
 
     @staticmethod
     def upload(current, total, progress, task_id, upload_manager) -> None:
-        upload_manager.update_file_part(
-            file_part=current // (512 * 1024)
-        )
         progress.update(
             task_id,
             completed=current,

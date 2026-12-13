@@ -5,12 +5,16 @@
 # File:downloader.py
 import os
 import sys
+import signal
 import random
 import asyncio
 import datetime
 
-from functools import partial
+from copy import copy
+from functools import cached_property, partial
 from contextlib import aclosing
+from itertools import chain, islice
+from weakref import WeakValueDictionary
 from sqlite3 import OperationalError
 from typing import Union, Callable, Optional, Dict, Set
 
@@ -78,7 +82,6 @@ from module.enums import (
 from module.language import _t
 from module.path_tool import (
     is_file_duplicate,
-    safe_delete,
     get_file_size,
     split_path,
     compare_file_size,
@@ -109,7 +112,6 @@ class TelegramRestrictedMediaDownloader(Bot):
     def __init__(self):
         super().__init__()
         self.loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
-        self.event: asyncio.Event = asyncio.Event()
         self.app: Application = Application()
         self.memory_download_lock: asyncio.Lock = asyncio.Lock()
         self.filename_prompt_lock: asyncio.Lock = asyncio.Lock()
@@ -122,33 +124,29 @@ class TelegramRestrictedMediaDownloader(Bot):
         self.pending_download_tasks: Dict[str, dict] = {}
         self.cancelled_download_task_ids: Set[str] = set()
         self.download_task_semaphore: asyncio.Semaphore = asyncio.Semaphore(self.app.max_download_task)
-        self.download_path_locks: Dict[str, asyncio.Lock] = {}
+        # Owners and waiters hold the lock strongly. Forget idle paths on long-lived bots.
+        self.download_path_locks = WeakValueDictionary()
         self.is_running: bool = False
         self.running_log: Set[bool] = set()
         self.running_log.add(self.is_running)
         self.pb: ProgressBar = ProgressBar()
         self.uploader: Union[TelegramUploader, None] = None
-        self.cd: Union[CallbackData, None] = None
+        self.cd = CallbackData()
         self.my_id: int = 0
 
     def __next_active_download_task_id(self) -> str:
         self.active_download_task_counter += 1
         return str(self.active_download_task_counter)
 
-    def __get_active_download_tasks(self, request_user_id: Union[int, None] = None) -> list:
-        return [
-            (task_id, task_meta)
-            for task_id, task_meta in sorted(self.active_download_tasks.items(), key=lambda item: int(item[0]))
-            if task_meta.get('task') and self.__is_download_task_visible(
-                task_meta, request_user_id)
-        ]
+    @cached_property
+    def _link_lookup_slots(self):
+        # Metadata requests should neither flood Telegram nor consume transfer slots.
+        return asyncio.Semaphore(max(1, self.app.max_download_task))
 
-    def __get_pending_download_tasks(self, request_user_id: Union[int, None] = None) -> list:
-        return [
-            (task_id, task_meta)
-            for task_id, task_meta in sorted(self.pending_download_tasks.items(), key=lambda item: int(item[0]))
-            if not task_meta.get('cancel_requested') and self.__is_download_task_visible(task_meta, request_user_id)
-        ]
+    @cached_property
+    def _metadata_slots(self):
+        # Bound queued filesystem work so bulk imports don't starve active writes.
+        return asyncio.Semaphore(max(2, self.app.max_download_task))
 
     def __is_tracked_download_cancelled(self, task_id: Union[str, None]) -> bool:
         return bool(task_id and task_id in self.cancelled_download_task_ids)
@@ -188,17 +186,21 @@ class TelegramRestrictedMediaDownloader(Bot):
         return text
 
     def __download_task_page(self, request_user_id=None, page=0):
-        pending = self.__get_pending_download_tasks(request_user_id)
-        active = self.__get_active_download_tasks(request_user_id)
-        tasks = [(task_id, meta, False) for task_id, meta in pending]
-        tasks += [(task_id, meta, True) for task_id, meta in active]
+        # Registries are updated atomically on this loop. Administrators can use
+        # their live sizes and read just the requested page, even for long queues.
+        active = self.active_download_tasks.items()
+        pending = self.pending_download_tasks.items()
+        if request_user_id is not None and not self.__is_admin_user(request_user_id):
+            active = [(key, meta) for key, meta in active if meta.get('request_user_id') == request_user_id]
+            pending = [(key, meta) for key, meta in pending if meta.get('request_user_id') == request_user_id]
         page_size = 6
-        pages = max(1, (len(tasks) + page_size - 1) // page_size)
+        pages = max(1, (len(active) + len(pending) + page_size - 1) // page_size)
         page = min(max(0, page), pages - 1)
-        visible = tasks[page * page_size:(page + 1) * page_size]
+        visible = islice(chain(active, pending), page * page_size, (page + 1) * page_size)
         text = f'📥下载任务:等待 {len(pending)},运行 {len(active)} (第{page + 1}/{pages}页)'
         keyboard = []
-        for task_id, meta, running in visible:
+        for task_id, meta in visible:
+            running = task_id in self.active_download_tasks
             formatter = self.__format_active_download_task if running else self.__format_pending_download_task
             text += '\n\n' + formatter(task_id, meta)
             if not meta.get('cancel_requested'):
@@ -215,7 +217,7 @@ class TelegramRestrictedMediaDownloader(Bot):
         keyboard.append([
             InlineKeyboardButton('🔄刷新', callback_data=f'{BotCallbackText.DOWNLOAD_TASKS}:{page}'),
             InlineKeyboardButton(BotButton.HELP_PAGE, callback_data=BotCallbackText.BACK_HELP)])
-        if not tasks:
+        if not active and not pending:
             text = '📥当前没有正在下载的任务。'
         return text, InlineKeyboardMarkup(keyboard)
 
@@ -271,6 +273,7 @@ class TelegramRestrictedMediaDownloader(Bot):
         try:
             await callback_query.message.edit_text(
                 text=f'确认取消以下下载任务吗?\n\n{self.__format_active_download_task(task_id, task_meta)}',
+                parse_mode=ParseMode.DISABLED,
                 reply_markup=InlineKeyboardMarkup([
                     [
                         InlineKeyboardButton(
@@ -297,6 +300,7 @@ class TelegramRestrictedMediaDownloader(Bot):
         try:
             await callback_query.message.edit_text(
                 text=f'确认取消以下等待任务吗?\n\n{self.__format_pending_download_task(task_id, task_meta)}',
+                parse_mode=ParseMode.DISABLED,
                 reply_markup=InlineKeyboardMarkup([
                     [
                         InlineKeyboardButton(
@@ -349,6 +353,7 @@ class TelegramRestrictedMediaDownloader(Bot):
                 try:
                     await callback_query.message.edit_text(
                         text=f'已取消等待任务:\n\n{self.__format_pending_download_task(task_id, task_meta)}',
+                        parse_mode=ParseMode.DISABLED,
                         reply_markup=self.__download_task_list_keyboard(request_user_id),
                         link_preview_options=LINK_PREVIEW_OPTIONS
                     )
@@ -368,12 +373,13 @@ class TelegramRestrictedMediaDownloader(Bot):
         task_meta['cancel_requested'] = True
         if task.cancel():
             text = f'已发送取消请求:\n\n{self.__format_active_download_task(task_id, task_meta)}'
-            log.info(f'用户通过机器人取消下载任务:{task_meta}')
+            log.info(f'用户通过机器人取消下载任务:#{task_id}')
         else:
             text = '该下载任务已完成或无法取消。'
         try:
             await callback_query.message.edit_text(
                 text=text,
+                parse_mode=ParseMode.DISABLED,
                 reply_markup=self.__download_task_list_keyboard(request_user_id),
                 link_preview_options=LINK_PREVIEW_OPTIONS
             )
@@ -397,7 +403,7 @@ class TelegramRestrictedMediaDownloader(Bot):
     async def __reserve_memory_download(self, file_size: int) -> bool:
         """为内存下载预留容量,容量不足时回退到磁盘缓存。"""
         memory_limit = self.app.memory_download_limit_bytes
-        if memory_limit <= 0 or file_size > memory_limit:
+        if memory_limit <= 0 or not file_size or file_size < 0 or file_size > memory_limit:
             return False
         async with self.memory_download_lock:
             if self.memory_download_used + file_size > memory_limit:
@@ -407,6 +413,15 @@ class TelegramRestrictedMediaDownloader(Bot):
 
     def __release_memory_download(self, file_size: int) -> None:
         self.memory_download_used = max(0, self.memory_download_used - file_size)
+
+    def __apply_download_file_mode(self, file_path: str) -> None:
+        if not file_path or os.path.islink(file_path) or not os.path.isfile(file_path):
+            return None
+        try:
+            os.chmod(file_path, self.app.download_file_mode)
+            log.info(f'已设置下载文件权限:"{file_path}"({self.app.download_file_mode:04o})。')
+        except OSError as e:
+            log.error(f'设置下载文件权限失败:"{file_path}",{_t(KeyWord.REASON)}:"{e}"')
 
     def __is_video_filename_selectable(self, message: pyrogram.types.Message, dtype: str) -> bool:
         if dtype in (DownloadType.VIDEO, DownloadType.VIDEO_NOTE):
@@ -533,67 +548,60 @@ class TelegramRestrictedMediaDownloader(Bot):
             )
             return None
         self.last_client = client
-        self.last_message = message
         link_meta: Union[dict, None] = await super().get_download_link_from_bot(client, message)
         if link_meta is None:
             return None
         right_link: set = link_meta.get('right_link')
         invalid_link: set = link_meta.get('invalid_link')
         last_bot_message: Union[pyrogram.types.Message, None] = link_meta.get('last_bot_message')
-        exist_link: set = set([_ for _ in right_link if _ in self.bot_task_link])
-        exist_link.update(right_link & DownloadTask.COMPLETE_LINK)
+        exist_link = (right_link & self.bot_task_link) | (right_link & DownloadTask.COMPLETE_LINK)
         if not with_upload:
             right_link -= exist_link
-        if last_bot_message:
+        # Register before the next await, so two simultaneous commands cannot
+        # both pass duplicate detection. One summary per batch avoids flooding
+        # the bot connection with identical edits for every individual link.
+        links = sorted(right_link)
+        tasks = [
+            self.__enqueue_download_task(link, client, message, with_upload)
+            for link in links
+        ]
+        if last_bot_message and exist_link and not with_upload:
             await self.safe_edit_message(
                 client=client,
                 message=message,
                 last_message_id=last_bot_message.id,
                 text=self.update_text(
                     right_link=right_link,
-                    exist_link=exist_link if not with_upload else None,
+                    exist_link=exist_link,
                     invalid_link=invalid_link
                 )
             )
-        else:
-            log.warning('消息过长编辑频繁,暂时无法通过机器人显示通知。')
-        links: Union[set, None] = self.__process_links(link=list(right_link))
-
-        if links is None:
-            return None
-        if with_upload:
-            await self.__create_download_tasks_from_bot(
-                links=links,
-                invalid_link=invalid_link,
-                right_link=right_link,
-                exist_link=exist_link,
-                client=client,
-                message=message,
-                last_bot_message=last_bot_message,
-                with_upload=with_upload
-            )
-        else:
-            for link in sorted(links):
-                self.__enqueue_download_task_from_bot(
-                    link=link,
-                    invalid_link=invalid_link,
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        changed = False
+        for link, result in zip(links, results):
+            if isinstance(result, BaseException) or result.get('status') == DownloadStatus.FAILURE:
+                changed = True
+                right_link.discard(link)
+                if not isinstance(result, asyncio.CancelledError):
+                    invalid_link.add(link)
+        if changed and last_bot_message:
+            remaining = right_link or invalid_link or (exist_link and not with_upload)
+            await self.safe_edit_message(
+                client=client, message=message, last_message_id=last_bot_message.id,
+                text=self.update_text(
                     right_link=right_link,
-                    exist_link=exist_link,
-                    client=client,
-                    message=message,
-                    last_bot_message=last_bot_message
-                )
+                    exist_link=exist_link if not with_upload else None,
+                    invalid_link=invalid_link
+                ) if remaining else '本批下载请求已取消。'
+            )
 
-    def __enqueue_download_task_from_bot(
+    def __enqueue_download_task(
             self,
             link: str,
-            invalid_link: set,
-            right_link: set,
-            exist_link: set,
-            client: pyrogram.Client,
-            message: pyrogram.types.Message,
-            last_bot_message: Union[pyrogram.types.Message, None]
-    ) -> None:
+            client: Optional[pyrogram.Client] = None,
+            message: Optional[pyrogram.types.Message] = None,
+            with_upload: Optional[dict] = None
+    ) -> asyncio.Task:
         task_id = self.__next_active_download_task_id()
         request_user_id = getattr(getattr(message, 'from_user', None), 'id', None)
         self.pending_download_tasks[task_id] = {
@@ -602,111 +610,26 @@ class TelegramRestrictedMediaDownloader(Bot):
             'request_user_id': request_user_id,
             'cancel_requested': False
         }
+        if with_upload:
+            self.pending_download_tasks[task_id]['upload_group'] = (with_upload.get('link'), None)
         self.bot_task_link.add(link)
         task = self.create_background_task(
-            self.__run_queued_download_task(
-                task_id=task_id,
-                link=link,
-                invalid_link=invalid_link,
-                right_link=right_link,
-                exist_link=exist_link,
-                client=client,
-                message=message,
-                last_bot_message=last_bot_message
+            self.create_download_task(
+                message_ids=link, request_client=client, request_message=message,
+                with_upload=with_upload, track_task_id=task_id
             )
         )
         self.pending_download_tasks[task_id]['task'] = task
         task.add_done_callback(lambda done: self.__finish_pending_request(task_id, done))
+        return task
 
     def __finish_pending_request(self, task_id, task):
         meta = self.pending_download_tasks.get(task_id)
         if meta and meta.get('task') is task:
             self.pending_download_tasks.pop(task_id, None)
+            self.bot_task_link.discard(meta['link'])
         if task.cancelled():
             self.cancelled_download_task_ids.discard(task_id)
-
-    async def __run_queued_download_task(
-            self,
-            task_id: str,
-            link: str,
-            invalid_link: set,
-            right_link: set,
-            exist_link: set,
-            client: pyrogram.Client,
-            message: pyrogram.types.Message,
-            last_bot_message: Union[pyrogram.types.Message, None]
-    ) -> None:
-        task_meta = self.pending_download_tasks.get(task_id)
-        if not task_meta or task_meta.get('cancel_requested') or self.__is_tracked_download_cancelled(task_id):
-            self.cancelled_download_task_ids.discard(task_id)
-            return None
-        task_meta['status'] = '准备中'
-        try:
-            if task_meta.get('cancel_requested') or self.__is_tracked_download_cancelled(task_id):
-                return None
-            task_meta['status'] = '准备中'
-            await self.__create_download_tasks_from_bot(
-                links={link},
-                invalid_link=invalid_link,
-                right_link=right_link,
-                exist_link=exist_link,
-                client=client,
-                message=message,
-                last_bot_message=last_bot_message,
-                track_task_id=task_id
-            )
-        except Exception as e:
-            log.exception(f'后台分配下载任务失败,{_t(KeyWord.REASON)}:"{e}"')
-            self.bot_task_link.discard(link)
-        finally:
-            current_meta = self.pending_download_tasks.get(task_id)
-            if current_meta and current_meta.get('task') is asyncio.current_task():
-                self.pending_download_tasks.pop(task_id, None)
-                self.cancelled_download_task_ids.discard(task_id)
-
-    async def __create_download_tasks_from_bot(
-            self,
-            links: set,
-            invalid_link: set,
-            right_link: set,
-            exist_link: set,
-            client: pyrogram.Client,
-            message: pyrogram.types.Message,
-            last_bot_message: Union[pyrogram.types.Message, None],
-            with_upload: Union[dict, None] = None,
-            track_task_id: Union[str, None] = None
-    ) -> None:
-        for link in links:
-            if not with_upload and not track_task_id:
-                self.bot_task_link.add(link)
-            task: dict = await self.create_download_task(
-                message_ids=link,
-                retry=None,
-                with_upload=with_upload,
-                request_client=client,
-                request_message=message,
-                track_task_id=track_task_id
-            )
-            if self.__is_tracked_download_cancelled(track_task_id):
-                self.bot_task_link.discard(link)
-                continue
-            if task.get('status') == DownloadStatus.FAILURE:
-                invalid_link.add(link)
-                self.bot_task_link.discard(link)
-            else:
-                self.bot_task_link.add(link)
-        right_link -= invalid_link
-        if last_bot_message:
-            await self.safe_edit_message(
-                client=client,
-                message=message,
-                last_message_id=last_bot_message.id,
-                text=self.update_text(
-                    right_link=right_link,
-                    exist_link=exist_link if not with_upload else None,
-                    invalid_link=invalid_link
-                )
-            )
 
     async def get_upload_link_from_bot(
             self,
@@ -950,7 +873,6 @@ class TelegramRestrictedMediaDownloader(Bot):
             message: pyrogram.types.Message
     ):
         self.last_client: pyrogram.Client = client
-        self.last_message: pyrogram.types.Message = message
         if self.gc.config.get(BotCallbackText.NOTICE):
             chat_id = message.from_user.id
             await asyncio.gather(
@@ -1076,32 +998,26 @@ class TelegramRestrictedMediaDownloader(Bot):
             await callback_query.message.edit_text(meta.get('text'))
             await callback_query.message.edit_reply_markup(meta.get('keyboard'))
         elif callback_data in (BotCallbackText.DOWNLOAD, BotCallbackText.DOWNLOAD_UPLOAD):
-            if not isinstance(self.cd.data, dict):
+            meta = self.cd.take(callback_query)
+            if not meta or 'request' not in meta:
+                await callback_query.message.reply_text('该操作已失效，请重新发起。')
                 return None
-            meta: Union[dict, None] = self.cd.data.copy()
-            self.cd.data = None
             origin_link: str = meta.get('origin_link')
             target_link: str = meta.get('target_link')
             start_id: Union[int, None] = meta.get('start_id')
             end_id: Union[int, None] = meta.get('end_id')
-            if callback_data == BotCallbackText.DOWNLOAD:
-                self.last_message.text = f'/download {origin_link} {start_id} {end_id}'
-                await self.get_download_link_from_bot(
-                    client=self.last_client,
-                    message=self.last_message
-                )
-            elif callback_data == BotCallbackText.DOWNLOAD_UPLOAD:
-                self.last_message.text = f'/download {origin_link} {start_id} {end_id}'
-                await self.get_download_link_from_bot(
-                    client=self.last_client,
-                    message=self.last_message,
-                    with_upload={
-                        'link': target_link,
-                        'file_name': None,
-                        'with_delete': self.gc.upload_delete,
-                        'send_as_media_group': True
-                    }
-                )
+            request = copy(meta['request'])
+            request.text = f'/download {origin_link} {start_id} {end_id}'
+            await self.get_download_link_from_bot(
+                client=client,
+                message=request,
+                with_upload={
+                    'link': target_link,
+                    'file_name': None,
+                    'with_delete': self.gc.upload_delete,
+                    'send_as_media_group': True
+                } if callback_data == BotCallbackText.DOWNLOAD_UPLOAD else None
+            )
             await kb.task_assign_button()
         elif callback_data == BotCallbackText.LOOKUP_LISTEN_INFO:
             await self.app.client.send_message(
@@ -1157,17 +1073,17 @@ class TelegramRestrictedMediaDownloader(Bot):
                 _prompt_string: str = '链接统计表'
                 _false_text: str = '😵😵😵没有链接需要统计。'
                 _choice: str = BotCallbackText.EXPORT_LINK_TABLE
-                res: Union[bool, None] = self.app.print_link_table(DownloadTask.LINK_INFO)
+                res = await self.__disk_call(self.app.print_link_table, DownloadTask.snapshot())
             elif callback_data == BotCallbackText.COUNT_TABLE:
                 _prompt_string: str = '计数统计表'
                 _false_text: str = '😵😵😵当前没有任何下载。'
                 _choice: str = BotCallbackText.EXPORT_COUNT_TABLE
-                res: Union[bool, None] = self.app.print_count_table()
+                res = await self.__disk_call(self.app.print_count_table)
             elif callback_data == BotCallbackText.UPLOAD_TABLE:
                 _prompt_string: str = '上传统计表'
                 _false_text: str = '😵😵😵当前没有任何上传。'
                 _choice: str = BotCallbackText.EXPORT_UPLOAD_TABLE
-                res: Union[bool, None] = self.app.print_upload_table(UploadTask.TASKS)
+                res = await self.__disk_call(self.app.print_upload_table, UploadTask.TASKS.copy())
             if res:
                 await callback_query.message.edit_text(f'👌👌👌`{_prompt_string}`已发送至您的「终端」请注意查收。')
                 await kb.choice_export_table_button(choice=_choice)
@@ -1221,23 +1137,26 @@ class TelegramRestrictedMediaDownloader(Bot):
             if callback_data == BotCallbackText.EXPORT_LINK_TABLE:
                 _prompt_string: str = '链接统计表'
                 _folder: str = 'DownloadRecordForm'
-                res: Union[bool, None] = self.app.print_link_table(
-                    link_info=DownloadTask.LINK_INFO,
+                res = await self.__disk_call(
+                    self.app.print_link_table,
+                    link_info=DownloadTask.snapshot(),
                     export=True,
                     only_export=True
                 )
             elif callback_data == BotCallbackText.EXPORT_COUNT_TABLE:
                 _prompt_string: str = '计数统计表'
                 _folder: str = 'DownloadRecordForm'
-                res: Union[bool, None] = self.app.print_count_table(
+                res = await self.__disk_call(
+                    self.app.print_count_table,
                     export=True,
                     only_export=True
                 )
             elif callback_data == BotCallbackText.EXPORT_UPLOAD_TABLE:
                 _prompt_string: str = '上传统计表'
                 _folder: str = 'UploadRecordForm'
-                res: Union[bool, None] = self.app.print_upload_table(
-                    upload_tasks=UploadTask.TASKS,
+                res = await self.__disk_call(
+                    self.app.print_upload_table,
+                    upload_tasks=UploadTask.TASKS.copy(),
                     export=True,
                     only_export=True
                 )
@@ -1380,6 +1299,9 @@ class TelegramRestrictedMediaDownloader(Bot):
                 BotCallbackText.REMOVE_LISTEN_DOWNLOAD):
             if callback_data.startswith(BotCallbackText.REMOVE_LISTEN_DOWNLOAD):
                 args: list = callback_data.split()
+                if len(args) != 2 or args[1] not in self.listen_download_chat:
+                    await callback_query.message.reply_text('该监听已移除。')
+                    return None
                 link: str = args[1]
                 self.app.client.remove_handler(self.listen_download_chat.get(link))
                 self.listen_download_chat.pop(link)
@@ -1391,10 +1313,10 @@ class TelegramRestrictedMediaDownloader(Bot):
                 console.log(p, style='#FF4689')
                 log.info(f'{p}当前的监听下载信息:{self.listen_download_chat}')
                 return None
-            if not isinstance(self.cd.data, dict):
+            meta = self.cd.take(callback_query)
+            if not meta or meta.get('link') not in self.listen_forward_chat:
+                await callback_query.message.reply_text('该操作已失效，请重新发起。')
                 return None
-            meta: Union[dict, None] = self.cd.data.copy()
-            self.cd.data = None
             link: str = meta.get('link')
             self.app.client.remove_handler(self.listen_forward_chat.get(link))
             self.listen_forward_chat.pop(link)
@@ -1440,6 +1362,11 @@ class TelegramRestrictedMediaDownloader(Bot):
             )  # 切换月份,选择日期。
         ):
             chat_id = BotCallbackText.DOWNLOAD_CHAT_ID
+            settings = self.download_chat_filter.get(chat_id, {})
+            if (settings.get('owner_id') != callback_query.from_user.id or
+                    settings.get('prompt_id') != callback_query.message.id):
+                await callback_query.message.reply_text('该频道设置已失效或由其他用户发起。')
+                return None
 
             def _get_update_time():
                 _start_timestamp = self.download_chat_filter[chat_id]['date_range'][
@@ -1507,8 +1434,10 @@ class TelegramRestrictedMediaDownloader(Bot):
                     enable=False
                 )  # 关闭关键词输入handler。
                 if callback_data == chat_id:
-                    await self.download_chat(chat_id=chat_id, callback_query=callback_query)
-                    _remove_chat_id(chat_id)
+                    try:
+                        await self.download_chat(chat_id=chat_id, callback_query=callback_query)
+                    finally:
+                        _remove_chat_id(chat_id)
                 elif callback_data == BotCallbackText.DOWNLOAD_CHAT_ID_CANCEL:
                     _remove_chat_id(chat_id)
                     await callback_query.message.edit_text(
@@ -1765,8 +1694,6 @@ class TelegramRestrictedMediaDownloader(Bot):
                             style='#FF4689'
                         )
                         await asyncio.sleep(amount)
-                    except Exception as e:
-                        log.error(f'无法转发"{message.text}"消息,{_t(KeyWord.REASON)}:"{e}"')
             else:
                 await self.app.client.copy_message(
                     chat_id=target_chat_id,
@@ -1814,10 +1741,9 @@ class TelegramRestrictedMediaDownloader(Bot):
                         callback_data=BotCallbackText.SETTING
                     )]]))
                 return None
-            self.last_message.text = f'/download {link}?single'
-            await self.get_download_link_from_bot(
-                client=self.last_client,
-                message=self.last_message,
+            await self.create_download_task(
+                message_ids=message,
+                single_link=True,
                 with_upload={
                     'link': target_link,
                     'file_name': None,
@@ -1837,7 +1763,6 @@ class TelegramRestrictedMediaDownloader(Bot):
         if meta is None:
             return None
         self.last_client: pyrogram.Client = client
-        self.last_message: pyrogram.types.Message = message
         origin_link: str = meta.get('origin_link')
         target_link: str = meta.get('target_link')
         start_id: int = meta.get('message_range')[0]
@@ -1881,7 +1806,7 @@ class TelegramRestrictedMediaDownloader(Bot):
                     reply_parameters=ReplyParameters(message_id=message.id),
                 )
                 return None
-            record_id: list = []
+            record_id = set()
             last_message = await client.send_message(
                 chat_id=message.from_user.id,
                 reply_parameters=ReplyParameters(message_id=message.id),
@@ -1905,26 +1830,25 @@ class TelegramRestrictedMediaDownloader(Bot):
                         target_link=target_link,
                         done_notice=False
                     )
-                    record_id.append(message_id)
+                    record_id.add(message_id)
                 except (ChatForwardsRestricted_400, ChatForwardsRestricted_406):
                     # TODO 存在内容保护限制时，文本类型的消息无需下载，而是直接send_message。
                     # TODO 存在内容保护限制时，下载后上传的消息转发时无法过滤类型。
-                    self.cd.data = {
-                        'origin_link': origin_link,
-                        'target_link': target_link,
-                        'start_id': start_id,
-                        'end_id': end_id
-                    }
                     channel = '@' + origin_chat.username if isinstance(
                         getattr(origin_chat, 'username'),
                         str) else ''
                     if not self.gc.download_upload:
-                        await client.send_message(
+                        prompt = await client.send_message(
                             chat_id=message.from_user.id,
                             text=f'⚠️⚠️⚠️无法转发⚠️⚠️⚠️\n`{origin_link}`\n{channel}存在内容保护限制。',
                             parse_mode=ParseMode.MARKDOWN,
                             reply_parameters=ReplyParameters(message_id=message.id),
                             reply_markup=KeyboardButton.restrict_forward_button()
+                        )
+                        self.cd.remember(
+                            message.from_user.id, prompt.id, request=message,
+                            origin_link=origin_link, target_link=target_link,
+                            start_id=start_id, end_id=end_id
                         )
                         return None
                     await client.send_message(
@@ -1933,10 +1857,11 @@ class TelegramRestrictedMediaDownloader(Bot):
                         parse_mode=ParseMode.MARKDOWN,
                         reply_parameters=ReplyParameters(message_id=message.id)
                     )
-                    self.last_message.text = f'/download {origin_link} {start_id} {end_id}'
+                    request = copy(message)
+                    request.text = f'/download {origin_link} {start_id} {end_id}'
                     await self.get_download_link_from_bot(
-                        client=self.last_client,
-                        message=self.last_message,
+                        client=client,
+                        message=request,
                         with_upload={
                             'link': target_link,
                             'file_name': None,
@@ -2050,13 +1975,9 @@ class TelegramRestrictedMediaDownloader(Bot):
             link: str,
             command: str
     ):
-        if command == '/listen_forward':
-            self.cd.data = {
-                'link': link
-            }
         args: list = link.split()
         forward_emoji = ' ➡️ '
-        await client.send_message(
+        prompt = await client.send_message(
             chat_id=message.from_user.id,
             reply_parameters=ReplyParameters(message_id=message.id),
             text=f'`{link if len(args) == 1 else forward_emoji.join(args)}`\n🚛已经在监听列表中。',
@@ -2071,6 +1992,9 @@ class TelegramRestrictedMediaDownloader(Bot):
             ]
             )
         )
+
+        if command == '/listen_forward':
+            self.cd.remember(message.from_user.id, prompt.id, link=link)
 
     async def on_listen(
             self,
@@ -2369,14 +2293,20 @@ class TelegramRestrictedMediaDownloader(Bot):
                 if result.get('e_code'):
                     raise OSError(result['e_code'])
             elif compare_size is not None and size > compare_size:
-                await self.__disk_call(safe_delete, temp_path)
-        downloaded = await self.__disk_call(get_file_size, temp_path)
-        # stream_media offsets are whole MiB chunks. Discard a partial tail.
-        downloaded = downloaded // chunk_size * chunk_size
-        f = await self.__disk_call(open, temp_path, 'r+b' if os.path.exists(temp_path) else 'wb')
+                await self.__disk_call(os.unlink, temp_path)
+        f = None
+        def open_partial():
+            nonlocal f
+            f = open(temp_path, 'a+b')
+
         try:
+            # Keep ownership even if cancellation arrives during open().
+            await self.__disk_call(open_partial)
+            # stream_media offsets are whole MiB chunks. Discard a partial tail.
+            downloaded = (await self.__disk_call(f.tell)) // chunk_size * chunk_size
             await self.__disk_call(f.truncate, downloaded)
             await self.__disk_call(f.seek, downloaded)
+            refreshed_at = None
             while True:
                 try:
                     async with aclosing(download_client.stream_media(
@@ -2388,6 +2318,9 @@ class TelegramRestrictedMediaDownloader(Bot):
                                 progress(downloaded, *progress_args)
                     break
                 except FileReferenceExpired:
+                    if refreshed_at == downloaded // chunk_size:
+                        raise
+                    refreshed_at = downloaded // chunk_size
                     message = await download_client.get_messages(
                         chat_id=message.chat.id, message_ids=message.id)
                 except (FloodWait, FloodPremiumWait) as error:
@@ -2397,7 +2330,8 @@ class TelegramRestrictedMediaDownloader(Bot):
                 await self.__disk_call(f.truncate, downloaded)
                 await self.__disk_call(f.seek, downloaded)
         finally:
-            await self.__disk_call(f.close)
+            if f is not None:
+                await self.__disk_call(f.close)
         if compare_size is None or downloaded == compare_size:
             result = await self.__disk_call(safe_replace, temp_path, file_name)
             if result.get('e_code'):
@@ -2411,11 +2345,14 @@ class TelegramRestrictedMediaDownloader(Bot):
             download_client: Optional[pyrogram.Client] = None) -> Union[str, None]:
         download_client = download_client or self.app.client
         buffer = bytearray()
+        refreshed_at = None
         while True:
             try:
                 async with aclosing(download_client.stream_media(
                         message=message, offset=len(buffer) // chunk_size)) as stream:
                     async for chunk in stream:
+                        if compare_size is not None and len(buffer) + len(chunk) > compare_size:
+                            return None
                         if self.app.memory_download_limit_bytes and len(buffer) + len(chunk) > self.app.memory_download_limit_bytes:
                             return None
                         buffer.extend(chunk)
@@ -2423,6 +2360,9 @@ class TelegramRestrictedMediaDownloader(Bot):
                             progress(len(buffer), *progress_args)
                 break
             except FileReferenceExpired:
+                if refreshed_at == len(buffer) // chunk_size:
+                    raise
+                refreshed_at = len(buffer) // chunk_size
                 message = await download_client.get_messages(
                     chat_id=message.chat.id, message_ids=message.id)
             except (FloodWait, FloodPremiumWait) as error:
@@ -2432,17 +2372,21 @@ class TelegramRestrictedMediaDownloader(Bot):
             return None
         def save():
             os.makedirs(os.path.dirname(save_file_path) or os.getcwd(), exist_ok=True)
-            if os.path.exists(save_file_path):
-                if compare_size is not None and get_file_size(save_file_path) == compare_size:
+            try:
+                output = open(save_file_path, 'xb')
+            except FileExistsError:
+                if compare_size is not None and is_file_duplicate(save_file_path, compare_size):
+                    self.__apply_download_file_mode(save_file_path)
                     return save_file_path
                 return None
             try:
-                with open(save_file_path, 'xb') as f:
+                with output as f:
                     f.write(buffer)
             except BaseException:
-                # An incomplete final file must never look like a completed download.
-                safe_delete(save_file_path)
+                # Clean up only our own incomplete file, never a competing creator's.
+                os.unlink(save_file_path)
                 raise
+            self.__apply_download_file_mode(save_file_path)
             return save_file_path
         return await self.__disk_call(save)
 
@@ -2500,6 +2444,10 @@ class TelegramRestrictedMediaDownloader(Bot):
             'request_user_id': getattr(getattr(request_message, 'from_user', None), 'id', None),
             'cancel_requested': False
         })
+        if with_upload and getattr(message, 'media_group_id', None):
+            task_meta['upload_group'] = (with_upload.get('link'), message.media_group_id)
+        else:
+            task_meta.pop('upload_group', None)
         task = self.create_background_task(self.__run_download_preparation(
             task_id, task_meta, chat_id, link_type, link, message, dict(retry),
             dict(with_upload) if with_upload else None, diy_download_type,
@@ -2576,8 +2524,10 @@ class TelegramRestrictedMediaDownloader(Bot):
                     request_message=request_message
                 )
                 retry['video_filename_mode'] = video_filename_mode
-            # Serialize terminal prompts and keep their timed input off the loop.
-            async with self.filename_prompt_lock:
+            # Only interactive terminal prompts are mutually exclusive. A slow
+            # prompt must not hold up unrelated files and bot-selected names.
+            prompt = video_filename_mode is None and self.__is_video_filename_selectable(message, valid_dtype)
+            async with (self.filename_prompt_lock if prompt else self._metadata_slots):
                 media_meta = await self.__disk_call(
                     self.get_media_meta, message=message, dtype=valid_dtype,
                     video_filename_mode=video_filename_mode)
@@ -2601,10 +2551,11 @@ class TelegramRestrictedMediaDownloader(Bot):
             path_lock = self.download_path_locks.setdefault(path_key, asyncio.Lock())
             await path_lock.acquire()
             pending_meta['path_lock'] = path_lock
-            if await self.__disk_call(is_file_duplicate,
-                    save_directory=save_directory,
-                    sever_file_size=sever_file_size
-            ):  # 检测是否存在。
+            async with self._metadata_slots:
+                exists = await self.__disk_call(is_file_duplicate, save_directory, sever_file_size)
+                if exists:
+                    await self.__disk_call(self.__apply_download_file_mode, save_directory)
+            if exists:
                 await self.download_complete_callback(
                     sever_file_size=sever_file_size,
                     temp_file_path=temp_file_path,
@@ -2647,6 +2598,8 @@ class TelegramRestrictedMediaDownloader(Bot):
                     'request_message': request_message,
                     'download_client': download_client,
                     'chat_id': chat_id,
+                    'link_type': link_type,
+                    'upload_group': pending_meta.get('upload_group'),
                     'message_id': file_id,
                     'file_name': file_name,
                     'file_size': sever_file_size,
@@ -2720,11 +2673,16 @@ class TelegramRestrictedMediaDownloader(Bot):
                 )
         else:
             _error = '不支持或被忽略的类型(已取消)。'
+            self.bot_task_link.discard(link)
             try:
-                _, __, ___, file_name, ____, format_file_size = self.get_media_meta(
-                    message=message,
-                    dtype=valid_dtype
-                ).values()
+                if valid_dtype is None:
+                    raise ValueError(_error)
+                async with self._metadata_slots:
+                    skipped = await self.__disk_call(
+                        self.get_media_meta, message=message, dtype=valid_dtype,
+                        video_filename_mode=self.app.video_filename_default_mode)
+                file_name = skipped['file_name']
+                format_file_size = skipped['format_file_size']
                 if file_name:
                     console.log(
                         f'{_t(KeyWord.DOWNLOAD_TASK)}'
@@ -2771,6 +2729,7 @@ class TelegramRestrictedMediaDownloader(Bot):
                     return False
                 if not is_file_duplicate(file_path, sever_file_size):
                     return False
+            self.__apply_download_file_mode(file_path)
             console.log(
                 f'{_t(KeyWord.DOWNLOAD_TASK)}'
                 f'{_t(KeyWord.FILE)}:"{file_path}",'
@@ -2803,15 +2762,26 @@ class TelegramRestrictedMediaDownloader(Bot):
         task_meta = self.active_download_tasks.pop(active_id, None)
         if task_meta is None:
             return
+        if task_meta.get('cancel_requested'):
+            self.bot_task_link.discard(task_meta.get('link'))
         path_lock = task_meta.get('path_lock')
         if path_lock:
             path_lock.release()
         self.download_task_semaphore.release()
         self.app.current_task_num = max(0, self.app.current_task_num - 1)
-        self.event.set()
         if memory:
             self.__release_memory_download(file_size)
         self.pb.progress.remove_task(task_id=progress_id)
+
+    def __queue_download_upload(self, options, message, file_path, file_size, request_message):
+        if self.uploader and options:
+            self.uploader.download_upload(
+                with_upload=dict(options, message_id=message.id,
+                                 media_group_id=getattr(message, 'media_group_id', None),
+                                 request_user_id=getattr(getattr(request_message, 'from_user', None), 'id', None),
+                                 file_size=file_size),
+                file_path=file_path
+            )
 
     @DownloadTask.on_complete
     async def download_complete_callback(
@@ -2849,18 +2819,7 @@ class TelegramRestrictedMediaDownloader(Bot):
                         f'{_t(KeyWord.TYPE)}:{_t(self.app.get_file_type(message, file_name, DownloadStatus.SKIP))},'
                         f'{_t(KeyWord.STATUS)}:{_t(DownloadStatus.SKIP)}。', style='#e6db74'
                     )
-                    if self.uploader:
-                        if with_upload and isinstance(with_upload, dict):
-                            try:
-                                media_group = message.get_media_group()
-                            except ValueError:
-                                media_group = None
-                            with_upload['message_id'] = message.id
-                            with_upload['media_group'] = media_group
-                            self.uploader.download_upload(
-                                with_upload=with_upload,
-                                file_path=os.path.join(self.env_save_directory(message), file_name)
-                            )
+                self.__queue_download_upload(with_upload, message, _future, sever_file_size, request_message)
             else:
                 active_task_meta = self.active_download_tasks.get(active_task_id)
                 cancel_requested = _future.cancelled() or bool(
@@ -2883,15 +2842,9 @@ class TelegramRestrictedMediaDownloader(Bot):
                     log.error(f'下载传输失败:{transfer_error}')
                 downloaded_file_path: str = os.path.join(self.env_save_directory(message), file_name)
                 if memory_download:
-                    if _future.cancelled():
-                        downloaded_file_path = ''
-                    else:
-                        try:
-                            downloaded_file_path = _future.result()
-                        except Exception as e:
-                            downloaded_file_path = ''
-                            log.error(f'内存下载任务失败,{_t(KeyWord.REASON)}:"{e}"')
-                    download_success: bool = bool(downloaded_file_path) and is_file_duplicate(
+                    downloaded_file_path = None if transfer_error else _future.result()
+                    download_success: bool = bool(downloaded_file_path) and await self.__disk_call(
+                        is_file_duplicate,
                         save_directory=downloaded_file_path,
                         sever_file_size=sever_file_size
                     )
@@ -2924,52 +2877,28 @@ class TelegramRestrictedMediaDownloader(Bot):
                         prompt=_t(KeyWord.CURRENT_DOWNLOAD_TASK),
                         num=self.app.current_task_num
                     )
-                    if self.uploader:
-                        if with_upload and isinstance(with_upload, dict):
-                            try:
-                                media_group = message.get_media_group()
-                            except ValueError:
-                                media_group = None
-                            with_upload['message_id'] = message.id
-                            with_upload['media_group'] = media_group
-                            self.uploader.download_upload(
-                                with_upload=with_upload,
-                                file_path=downloaded_file_path
-                            )
+                    self.__queue_download_upload(
+                        with_upload, message, downloaded_file_path, sever_file_size, request_message)
                 else:
                     if retry_count < self.app.max_download_retries:
                         retry_count += 1
-                        retry_task_id = self.__next_active_download_task_id()
-                        self.pending_download_tasks[retry_task_id] = {
-                            'link': link, 'file_name': file_name, 'status': '准备重试',
-                            'request_user_id': getattr(getattr(request_message, 'from_user', None), 'id', None),
-                            'cancel_requested': False
-                        }
-                        task = self.create_background_task(
-                            self.create_download_task(
-                                message_ids=link if isinstance(link, str) and link.startswith('https://t.me/') else message,
-                                retry={
-                                    'id': file_id,
-                                    'count': retry_count,
-                                    'video_filename_mode': video_filename_mode
-                                },
-                                with_upload=with_upload,
-                                diy_download_type=diy_download_type,
-                                request_client=request_client,
-                                request_message=request_message,
-                                track_task_id=retry_task_id,
-                                download_client=download_client
-                            )
+                        # Retry the exact member. Re-expanding a single link may
+                        # fetch an entire album and overwrite its completion count.
+                        await self.__add_task(
+                            chat_id=active_task_meta['chat_id'],
+                            link_type=active_task_meta['link_type'],
+                            link=link,
+                            message=message,
+                            retry={'id': file_id, 'count': retry_count,
+                                   'video_filename_mode': video_filename_mode},
+                            with_upload=with_upload, diy_download_type=diy_download_type,
+                            request_client=request_client, request_message=request_message,
+                            download_client=download_client
                         )
-                        self.pending_download_tasks[retry_task_id]['task'] = task
-                        task.add_done_callback(partial(self.__finish_pending_request, retry_task_id))
-                        task.add_done_callback(
-                            partial(
-                                self.__retry_call,
-                                f'{_t(KeyWord.RE_DOWNLOAD)}:"{file_name}",'
-                                f'{_t(KeyWord.RETRY_TIMES)}:{retry_count}/{self.app.max_download_retries}。'
-                            )
-                        )
+                        console.log(
+                            f'{_t(KeyWord.RE_DOWNLOAD)}:"{file_name}",'
+                            f'{_t(KeyWord.RETRY_TIMES)}:{retry_count}/{self.app.max_download_retries}。',
+                            style='#FF4689')
                     else:
                         _error = f'(达到最大重试次数:{self.app.max_download_retries}次)。'
                         console.log(
@@ -2984,6 +2913,14 @@ class TelegramRestrictedMediaDownloader(Bot):
                         self.bot_task_link.discard(link)
                     link, file_name = None, None
             return link, file_name
+        except asyncio.CancelledError:
+            DownloadTask.set_error(link=link, key=file_name, value='用户取消下载任务')
+            self.bot_task_link.discard(link)
+            raise
+        except Exception as error:
+            DownloadTask.set_error(link=link, key=file_name, value=str(error))
+            self.bot_task_link.discard(link)
+            raise
         finally:
             if task_id is not None:
                 self.__finish_download_resources(
@@ -3016,17 +2953,14 @@ class TelegramRestrictedMediaDownloader(Bot):
                 callback_data=BotCallbackText.NULL
             )
         )
-        callback_query_text: str = cq.text
+        callback_query_text: str = cq.text if cq else origin_callback_query_text
         last_displayed_count: int = -1  # 记录上次显示的数量,初始化为-1确保第一次一定更新。
         last_update_time: float = 0  # 记录上次更新的时间戳。
         update_interval: float = 1.0  # 更新时间间隔(秒),无论多少条消息,都只在这个时间间隔更新一次。
 
         try:
             _filter = Filter()
-            download_chat_filter: Union[dict, None] = None
-            for i in self.download_chat_filter:
-                if chat_id == i:
-                    download_chat_filter = self.download_chat_filter.get(chat_id)
+            download_chat_filter = self.download_chat_filter.get(chat_id)
             if not download_chat_filter:
                 return None
             if not isinstance(download_chat_filter, dict):
@@ -3253,11 +3187,14 @@ class TelegramRestrictedMediaDownloader(Bot):
                 message_link = getattr(message_ids, 'link', None)
                 link = message_link if message_link else f'{chat_id}/{message_ids.id}'
             else:
-                meta: dict = await get_message_by_link(
-                    client=download_client,
-                    link=message_ids,
-                    single_link=single_link
-                )
+                async with self._link_lookup_slots:
+                    if track_task_id in self.pending_download_tasks:
+                        self.pending_download_tasks[track_task_id]['status'] = '解析链接'
+                    meta = await get_message_by_link(
+                        client=download_client,
+                        link=message_ids,
+                        single_link=single_link
+                    )
                 link = message_ids
 
             link_type, chat_id, message, member_num = meta.values()
@@ -3349,8 +3286,6 @@ class TelegramRestrictedMediaDownloader(Bot):
                 }
             }
         except BotMethodInvalid as e:
-            res: bool = safe_delete(file_p_d=os.path.join(self.app.DIRECTORY_NAME, 'sessions'))
-            error_msg: str = '已删除旧会话文件' if res else '请手动删除软件目录下的sessions文件夹'
             return {
                 'chat_id': None,
                 'member_num': 0,
@@ -3359,8 +3294,7 @@ class TelegramRestrictedMediaDownloader(Bot):
                 'e_code': {
                     'all_member': str(e),
                     'error_msg':
-                        '检测到使用了「bot_token」方式登录了主账号的行为,'
-                        f'{error_msg},重启软件以「手机号码」方式重新登录'
+                        '该操作不支持机器人账号。请检查主账号会话并使用手机号码登录。'
                 }
             }
         except ValueError as e:
@@ -3397,48 +3331,28 @@ class TelegramRestrictedMediaDownloader(Bot):
                 }
             }
 
-    def __process_links(self, link: Union[str, list]) -> Union[set, None]:
-        """将链接(文本格式或链接)处理成集合。"""
-        start_content: str = 'https://t.me/'
-        links: set = set()
-        if isinstance(link, str):
-            if link.endswith('.txt') and os.path.isfile(link):
-                with open(file=link, mode='r', encoding='UTF-8') as _:
-                    _links: list = [content.strip() for content in _.readlines()]
-                for i in _links:
-                    if i.startswith(start_content):
-                        links.add(i)
-                        self.bot_task_link.add(i)
-                    elif i == '' or '#':
-                        continue
-                    else:
-                        log.warning(f'"{i}"是一个非法链接,{_t(KeyWord.STATUS)}:{_t(DownloadStatus.SKIP)}。')
-            elif link.startswith(start_content):
-                links.add(link)
-        elif isinstance(link, list):
-            for i in link:
-                _link: Union[set, None] = self.__process_links(link=i)
-                if _link is not None:
-                    links.update(_link)
-        if links:
-            return links
-        elif not self.app.bot_token:
-            console.log('🔗 没有找到有效链接,程序已退出。', style='#FF4689')
-            sys.exit(1)
-        else:
-            console.log('🔗 没有找到有效链接。', style='#FF4689')
-            return None
+    @staticmethod
+    def __process_links(link) -> list[str]:
+        """在工作线程中处理链接文件，去重后交给事件循环登记。"""
+        links = set()
+        for item in link if isinstance(link, list) else [link]:
+            if not isinstance(item, str):
+                continue
+            if item.startswith('https://t.me/'):
+                links.add(item)
+            elif item.endswith('.txt') and os.path.isfile(item):
+                with open(item, encoding='utf-8-sig') as source:
+                    for line in source:
+                        value = line.strip()
+                        if value.startswith('https://t.me/'):
+                            links.add(value)
+        return sorted(links)
 
-    def __retry_call(self, notice, _future):
-        if not _future.cancelled():
-            _future.exception()
-        console.log(notice, style='#FF4689')
-
-    async def __download_media_from_links(self) -> None:
+    async def __start_clients(self) -> None:
         await self.app.client.start(use_qr=False)
         self.my_id = await get_my_id(self.app.client)
         self.pb.progress.start()  # v1.1.8修复登录输入手机号不显示文本问题。
-        if self.app.bot_token is not None:
+        if self.app.bot_token:
             result = await self.start_bot(
                 self.app,
                 self.app.client,
@@ -3454,22 +3368,29 @@ class TelegramRestrictedMediaDownloader(Bot):
                 )
             )
             console.log(result, style='#B1DB74' if self.is_bot_running else '#FF4689')
-            if self.is_bot_running:
-                self.uploader = TelegramUploader(download_object=self)
-                self.cd = CallbackData()
-                if self.gc.upload_delete:
-                    console.log(
-                        f'在使用转发(/forward)、监听转发(/listen_forward)、上传(/upload)、递归上传(/upload_r)时:\n'
-                        f'当检测到"受限转发"时,自动采用"下载后上传"的方式,并在完成后删除本地文件。\n'
-                        f'如需关闭,前往机器人[帮助页面]->[设置]->[上传设置]进行修改。\n',
-                        style='#FF4689'
-                    )
+            if not self.is_bot_running:
+                raise RuntimeError(result)
+            self.uploader = TelegramUploader(download_object=self)
+            if self.gc.upload_delete:
+                console.log(
+                    '转发或上传时启用了自动删除，确认发送成功后会删除本地文件。\n'
+                    '如需关闭，前往机器人[帮助页面]->[设置]->[上传设置]进行修改。\n',
+                    style='#FF4689'
+                )
+            log.info('机器人已启动，下载和上传处理程序已就绪。')
         self.is_running = True
         self.running_log.add(self.is_running)
-        links: Union[set, None] = self.__process_links(link=self.app.links)
+
+    async def __download_media_from_links(self) -> None:
         try:
-            for link in sorted(links or ()):
-                self.create_background_task(self.create_download_task(message_ids=link, retry=None))
+            await self.__start_clients()
+            links = await asyncio.to_thread(self.__process_links, self.app.links)
+            if not links and not self.is_bot_running:
+                raise ValueError('没有找到有效链接。')
+            for index, link in enumerate(links, 1):
+                self.__enqueue_download_task(link)
+                if index % 32 == 0:
+                    await asyncio.sleep(0)
             while self.background_tasks or self.is_bot_running:
                 self.background_changed.clear()
                 await self.background_changed.wait()
@@ -3480,21 +3401,57 @@ class TelegramRestrictedMediaDownloader(Bot):
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-            if self.uploader:
-                await self.uploader.stop()
-            if self.bot and self.bot.is_connected:
-                await self.bot.stop()
-            if self.app.client.is_connected:
-                await self.app.client.stop()
+            for resource in (self.uploader, self.bot, self.app.client):
+                if resource is None:
+                    continue
+                try:
+                    if resource is self.uploader:
+                        await resource.stop()
+                    elif resource.is_connected:
+                        if getattr(resource, 'is_initialized', True):
+                            await resource.stop()
+                        else:
+                            await resource.disconnect()
+                except Exception:
+                    log.exception('停止客户端或上传任务时出错。')
+
+    def _run_until_stopped(self) -> None:
+        main = self.loop.create_task(self.__download_media_from_links())
+        handlers = {}
+
+        def stop():
+            if not main.done() and not main.cancelling():
+                main.cancel()
+
+        try:
+            if sys.platform != 'win32':
+                for signum in (signal.SIGTERM, signal.SIGINT):
+                    previous = signal.getsignal(signum)
+                    try:
+                        self.loop.add_signal_handler(signum, stop)
+                    except (NotImplementedError, RuntimeError):
+                        break
+                    handlers[signum] = previous
+            self.loop.run_until_complete(main)
+        except KeyboardInterrupt:
+            stop()
+            self.loop.run_until_complete(asyncio.gather(main, return_exceptions=True))
+            raise
+        finally:
+            for signum, previous in handlers.items():
+                self.loop.remove_signal_handler(signum)
+                signal.signal(signum, previous)
 
     def run(self) -> None:
         record_error: bool = False
+        interrupted = False
         try:
-            MetaData.print_helper()
-            MetaData.print_meta()
+            if console.is_terminal:
+                MetaData.print_helper()
+                MetaData.print_meta()
             self.app.print_env_table(self.app)
             self.app.print_config_table(self.app)
-            self.loop.run_until_complete(self.__download_media_from_links())
+            self._run_until_stopped()
         except KeyError as e:
             record_error: bool = True
             if str(e) == '0':
@@ -3510,12 +3467,8 @@ class TelegramRestrictedMediaDownloader(Bot):
             log.exception(f'运行出错,{_t(KeyWord.REASON)}:"{e}"')
         except (SessionRevoked, AuthKeyUnregistered, SessionExpired, Unauthorized) as e:
             log.error(f'登录时遇到错误,{_t(KeyWord.REASON)}:"{e}"')
-            res: bool = safe_delete(file_p_d=os.path.join(self.app.DIRECTORY_NAME, 'sessions'))
             record_error: bool = True
-            if res:
-                log.warning('账号已失效,已删除旧会话文件,请重启软件。')
-            else:
-                log.error('账号已失效,请手动删除软件目录下的sessions文件夹后重启软件。')
+            log.warning('登录已失效，请检查对应账号并重新登录。已保留现有会话文件。')
         except (ConnectionError, TimeoutError) as e:
             record_error: bool = True
             if not self.app.enable_proxy:
@@ -3523,11 +3476,9 @@ class TelegramRestrictedMediaDownloader(Bot):
                 console.print(Issues.PROXY_NOT_CONFIGURED)
             else:
                 log.error(f'网络连接失败,请检查VPN是否可用,{_t(KeyWord.REASON)}:"{e}"')
-        except AttributeError as e:
-            record_error: bool = True
-            log.error(f'登录超时,请重新打开软件尝试登录,{_t(KeyWord.REASON)}:"{e}"')
-        except KeyboardInterrupt:
-            console.log('⌨️ 用户键盘中断。')
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            interrupted = True
+            log.info('已收到停止请求，后台任务与客户端已关闭。')
         except OperationalError as e:
             record_error: bool = True
             log.error(
@@ -3538,18 +3489,22 @@ class TelegramRestrictedMediaDownloader(Bot):
         finally:
             self.is_running = False
             self.pb.progress.stop()
-            if not record_error:
+            if not record_error and not interrupted:
+                exports = self.gc.get_config('export_table') or {}
                 self.app.print_link_table(
                     link_info=DownloadTask.LINK_INFO,
-                    export=self.gc.get_config('export_table').get('link')
+                    export=exports.get('link')
                 )
                 self.app.print_count_table(
-                    export=self.gc.get_config('export_table').get('count')
+                    export=exports.get('count')
                 )
                 self.app.print_upload_table(
                     upload_tasks=UploadTask.TASKS,
-                    export=self.gc.get_config('export_table').get('upload')
+                    export=exports.get('upload')
                 )
                 MetaData.pay()
                 self.app.process_shutdown(60) if len(self.running_log) == 2 else None  # v1.2.8如果并未打开客户端执行任何下载,则不执行关机。
-            self.app.ctrl_c()
+            if not interrupted:
+                self.app.ctrl_c()
+        if record_error:
+            raise SystemExit(1)

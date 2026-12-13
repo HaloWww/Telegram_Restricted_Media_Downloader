@@ -88,7 +88,6 @@ class Bot:
         self.gc = GlobalConfig()
         self.root: list = []
         self.last_client: Union[pyrogram.Client, None] = None
-        self.last_message: Union[pyrogram.types.Message, None] = None
         self.listen_download_chat: dict = {}
         self.listen_forward_chat: dict = {}
         self.handle_media_groups: dict = {}
@@ -180,7 +179,7 @@ class Bot:
             # 先创建 handler 对象，然后添加。
             self.keyword_handler = MessageHandler(
                 partial(self.handle_keyword_input, chat_id, callback_query, callback_prompt),
-                filters=self.bot_admin_filter() & pyrogram.filters.text & (
+                filters=self.bot_admin_filter() & pyrogram.filters.user(callback_query.from_user.id) & pyrogram.filters.text & (
                     lambda client, m: isinstance(
                         m,
                         pyrogram.types.Message
@@ -345,8 +344,15 @@ class Bot:
                     len(link) == 3
             ):
                 # v1.5.1 支持范围下载。
-                start_id: int = int(safe_index(link, 1, -1))
-                end_id: int = int(safe_index(link, 2, -1))
+                try:
+                    start_id, end_id = int(link[1]), int(link[2])
+                except ValueError:
+                    await client.send_message(
+                        chat_id=message.from_user.id,
+                        reply_parameters=ReplyParameters(message_id=message.id),
+                        text='起始和结束消息 ID 必须是整数。'
+                    )
+                    return None
                 if not await self.check_download_range(
                         start_id=start_id,
                         end_id=end_id,
@@ -358,6 +364,8 @@ class Bot:
                 invalid_link: set = set()
                 for i in range(start_id, end_id + 1):
                     right_link.add(f'{link[0]}/{i}?single')  # v1.6.7 修复范围下载链接为组时,重复下载问题。
+                    if (i - start_id + 1) % 512 == 0:
+                        await asyncio.sleep(0)
             else:
                 right_link: set = set([_ for _ in link if _.startswith('https://t.me/')])
                 invalid_link: set = set([_ for _ in link if not _.startswith('https://t.me/')])
@@ -430,6 +438,14 @@ class Bot:
                 link_preview_options=LINK_PREVIEW_OPTIONS
             )
             return None
+        chat_id = str(chat_id)
+        # Another request may have completed parse_link while we were waiting.
+        if BotCallbackText.DOWNLOAD_CHAT_ID != 'download_chat_id':
+            await client.send_message(
+                chat_id=message.from_user.id,
+                text='请先执行或取消上一次频道下载设置。'
+            )
+            return None
         if chat_id in self.download_chat_filter:
             await client.send_message(
                 chat_id=message.from_user.id,
@@ -439,8 +455,9 @@ class Bot:
                 link_preview_options=LINK_PREVIEW_OPTIONS
             )
             return None
-        BotCallbackText.DOWNLOAD_CHAT_ID = str(chat_id)
-        self.download_chat_filter[BotCallbackText.DOWNLOAD_CHAT_ID] = {
+        BotCallbackText.DOWNLOAD_CHAT_ID = chat_id
+        self.download_chat_filter[chat_id] = {
+            'owner_id': message.from_user.id,
             'date_range':
                 {
                     'start_date': None,
@@ -461,22 +478,28 @@ class Bot:
             'title': {},
             'comment': False
         }
-        log.info(f'"{BotCallbackText.DOWNLOAD_CHAT_ID}"已添加至{self.download_chat_filter}。')
+        log.info(f'已添加频道下载设置 "{chat_id}"。')
         format_dtype = ','.join([_t(_) for _ in DownloadType()])
         include_comment = self.download_chat_filter[BotCallbackText.DOWNLOAD_CHAT_ID]['comment']
         comment: str = '开' if include_comment else '关'
-        await client.send_message(
-            chat_id=message.from_user.id,
-            reply_parameters=ReplyParameters(message_id=message.id),
-            text=f'💬下载频道:`{chat_id}`\n'
-                 f'⏮️当前选择的起始日期为:未定义\n'
-                 f'⏭️当前选择的结束日期为:未定义\n'
-                 f'📝当前选择的下载类型为:{format_dtype}\n'
-                 f'🔑当前匹配的关键词为:未定义\n'
-                 f'👥包含评论区:{comment}',
-            reply_markup=KeyboardButton.download_chat_filter_button(include_comment),
-            link_preview_options=LINK_PREVIEW_OPTIONS
-        )
+        try:
+            prompt = await client.send_message(
+                chat_id=message.from_user.id,
+                reply_parameters=ReplyParameters(message_id=message.id),
+                text=f'💬下载频道:`{chat_id}`\n'
+                     f'⏮️当前选择的起始日期为:未定义\n'
+                     f'⏭️当前选择的结束日期为:未定义\n'
+                     f'📝当前选择的下载类型为:{format_dtype}\n'
+                     f'🔑当前匹配的关键词为:未定义\n'
+                     f'👥包含评论区:{comment}',
+                reply_markup=KeyboardButton.download_chat_filter_button(include_comment),
+                link_preview_options=LINK_PREVIEW_OPTIONS
+            )
+            self.download_chat_filter[chat_id]['prompt_id'] = prompt.id
+        except (Exception, asyncio.CancelledError):
+            self.download_chat_filter.pop(chat_id, None)
+            BotCallbackText.DOWNLOAD_CHAT_ID = 'download_chat_id'
+            raise
 
     @staticmethod
     async def safe_process_message(
@@ -620,8 +643,15 @@ class Bot:
         await self.help(client, message)
 
     @staticmethod
-    async def callback_data(client: pyrogram.Client, callback_query: CallbackQuery) -> Union[str, None]:
-        await callback_query.answer()
+    async def _answer_callback(callback_query):
+        try:
+            await callback_query.answer()
+        except Exception as error:
+            log.debug('无法确认按钮点击：%s', error)
+
+    async def callback_data(self, client: pyrogram.Client, callback_query: CallbackQuery) -> Union[str, None]:
+        # A delayed or expired acknowledgement must not block a local cancellation.
+        self.create_background_task(self._answer_callback(callback_query))
         data = callback_query.data
         if not data:
             return None
@@ -755,39 +785,47 @@ class Bot:
                         link=target_link,
                         user_client=self.user,
                         bot_client=self.bot,
-                        bot_message=self.last_message,
+                        bot_message=message,
                         error_msg=f'⬇️⬇️⬇️目标频道不存在⬇️⬇️⬇️\n{target_link}'
                     )
                 if not valid_link_cache[target_link]:
                     return None
-            if os.path.isdir(file_path):
-                upload_folder = []
-                if command == '/upload_r':
-                    upload_files = [os.path.join(root, filename) for root, dirs, files in os.walk(file_path) for
-                                    filename in files]
-                else:
-                    upload_files = safe_scan_directory_file(file_path)
-                for file_name in upload_files:
-                    new_message = copy.copy(message)
-                    new_message.text = f'/upload {os.path.join(file_path, file_name)} {target_link}'
-                    upload_folder.append(
-                        self.get_upload_link_from_bot(
-                            client=client,
-                            message=new_message,
-                            delete=delete,
-                            save_directory=save_directory,
-                            recursion=True,
-                            valid_link_cache=valid_link_cache
-                        )
-                    )
-                if upload_folder:
+            if not recursion and await asyncio.to_thread(os.path.isdir, file_path):
+                def scan():
+                    if command == '/upload_r':
+                        return [os.path.join(root, name) for root, _, files in os.walk(file_path) for name in files]
+                    return [os.path.join(file_path, name) for name in safe_scan_directory_file(file_path)]
+
+                upload_files = await asyncio.to_thread(scan)
+                if upload_files:
                     await client.send_message(
                         chat_id=message.from_user.id,
                         reply_parameters=ReplyParameters(message_id=message.id),
                         text=f'📤📤📤上传任务已创建,请耐心等待📤📤📤\n`{file_path}`',
                         link_preview_options=LINK_PREVIEW_OPTIONS
                     )
-                    await asyncio.gather(*upload_folder)
+                    pending = iter(upload_files)
+
+                    async def upload_worker():
+                        for path in pending:
+                            new_message = copy.copy(message)
+                            new_message.text = f'/upload {path} {target_link}'
+                            try:
+                                await self.get_upload_link_from_bot(
+                                    client=client,
+                                    message=new_message,
+                                    delete=delete,
+                                    save_directory=save_directory,
+                                    recursion=True,
+                                    valid_link_cache=valid_link_cache
+                                )
+                            except Exception:
+                                log.exception('无法上传文件 "%s"', path)
+
+                    workers = min(len(upload_files), max(1, self.application.max_upload_task))
+                    async with asyncio.TaskGroup() as group:
+                        for _ in range(workers):
+                            group.create_task(upload_worker())
                 else:
                     await client.send_message(
                         chat_id=message.from_user.id,
@@ -796,7 +834,11 @@ class Bot:
                         link_preview_options=LINK_PREVIEW_OPTIONS
                     )
                 return None
-            if not os.path.isfile(file_path):
+            def get_size():
+                return os.path.getsize(file_path) if os.path.isfile(file_path) else None
+
+            file_size = await asyncio.to_thread(get_size)
+            if file_size is None:
                 log.error(f'上传出错,{_t(KeyWord.REASON)}:"{file_path}"不存在。')
                 await client.send_message(
                     chat_id=message.from_user.id,
@@ -805,7 +847,6 @@ class Bot:
                     link_preview_options=LINK_PREVIEW_OPTIONS
                 )
                 return None
-            file_size = os.path.getsize(file_path)
             if file_size == 0:
                 await client.send_message(
                     chat_id=message.from_user.id,
@@ -813,6 +854,7 @@ class Bot:
                     text=f'⚠️⚠️⚠️上传文件大小为0⚠️⚠️⚠️\n`{file_path}`',
                     link_preview_options=LINK_PREVIEW_OPTIONS
                 )
+                return None
 
             if not is_allow_upload(file_size=file_size, is_premium=self.user.me.is_premium):
                 format_file_size: str = MetaData.suitable_units_display(file_size, unit='MiB', mebibyte=True)
@@ -824,6 +866,7 @@ class Bot:
                          f'(普通用户2000MiB,会员用户4000MiB)',
                     link_preview_options=LINK_PREVIEW_OPTIONS
                 )
+                return None
             if not recursion:
                 await client.send_message(
                     chat_id=message.from_user.id,
@@ -840,8 +883,9 @@ class Bot:
                         chat_id=None,
                         file_path=file_path,
                         file_id=self.user.rnd_id(),
-                        file_size=os.path.getsize(file_path),
+                        file_size=file_size,
                         file_part=[],
+                        request_user_id=message.from_user.id,
                         status=UploadStatus.PENDING
                     )
                 }
@@ -1075,8 +1119,9 @@ class Bot:
                     chat_id = DownloadTask.get(link=link, key='request_user_id')
                 except Exception:
                     chat_id = None
-            if chat_id is None and self.last_message:
-                chat_id = self.last_message.from_user.id
+            if chat_id is None and self.root:
+                # The last command may belong to an unrelated user.
+                chat_id = self.root[0]
             notice_client = self.bot or self.last_client
             if notice_client and chat_id:
                 while True:
@@ -1150,13 +1195,13 @@ class Bot:
             )
             self.bot.add_handler(
                 MessageHandler(
-                    self.download_tasks,
+                    self.background_handler(self.download_tasks),
                     filters=pyrogram.filters.command(['tasks']) & public_filter
                 )
             )
             self.bot.add_handler(
                 MessageHandler(
-                    self.get_download_chat_link_from_bot,
+                    self.background_handler(self.get_download_chat_link_from_bot),
                     filters=pyrogram.filters.command(['download_chat']) & admin_filter
                 )
             )
@@ -1276,15 +1321,17 @@ class Bot:
 
     @staticmethod
     def update_text(right_link: set, invalid_link: set, exist_link: Union[set, None] = None) -> list:
-        n = '\n'
-        right_msg = f'{BotMessage.RIGHT}{n.join(sorted(right_link))}' if right_link else ''
-        invalid_msg = f'{BotMessage.INVALID}{n.join(sorted(invalid_link))}{n}(具体原因请前往终端查看报错信息)' if invalid_link else ''
-        if exist_link:
-            exist_msg = f'{BotMessage.EXIST}{n.join(sorted(exist_link))}' if exist_link else ''
-            text: str = right_msg + n + exist_msg + n + invalid_msg
-        else:
-            text = right_msg + n + invalid_msg
-        return safe_message(text)
+        # Keep a range request to one editable reply, even for thousands of IDs.
+        groups = ((BotMessage.RIGHT, right_link), (BotMessage.EXIST, exist_link),
+                  (BotMessage.INVALID, invalid_link))
+        if sum(len(links) for _, links in groups if links) <= 100:
+            text = '\n'.join(title + '\n'.join(sorted(links)) for title, links in groups if links)
+            if invalid_link:
+                text += '\n(具体原因请前往终端查看报错信息)'
+            if text and len(text.encode('utf-16-le')) <= 2 * 3969:
+                return [text]
+        return [f'📥 已创建 {len(right_link)} 个任务，已存在 {len(exist_link or ())} 个，'
+                f'无效 {len(invalid_link or ())} 个。\n使用 /tasks 查看进度或取消。']
 
     async def safe_edit_message(
             self, client: pyrogram.Client,
@@ -2020,5 +2067,14 @@ class KeyboardButton:
 
 
 class CallbackData:
-    def __init__(self, data: Union[dict, None] = None):
-        self.data: Union[dict, None] = data
+    """One-shot prompts scoped to the requesting user and bot reply."""
+    def __init__(self):
+        self._prompts = {}
+
+    def remember(self, owner_id: int, prompt_id: int, **settings):
+        self._prompts[owner_id, prompt_id] = settings
+        if len(self._prompts) > 256:
+            self._prompts.pop(next(iter(self._prompts)))
+
+    def take(self, query: CallbackQuery) -> Union[dict, None]:
+        return self._prompts.pop((query.from_user.id, query.message.id), None)

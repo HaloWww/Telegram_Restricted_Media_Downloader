@@ -601,7 +601,8 @@ api_hash: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx # 申请的api_hash。
 api_id: 'xxxxxxxx' # 申请的api_id。
 # bot_token（选填）如果不填，就不能使用机器人功能。可前往https://t.me/BotFather免费申请。
 bot_token: 123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11
-bot_allowed_users: [] # 允许使用机器人下载功能的额外用户ID列表,登录主账号始终允许使用。
+bot_admin_users: [] # 机器人管理员用户ID列表,登录主账号始终为管理员。
+bot_allowed_users: [] # 机器人普通用户ID列表,仅允许使用下载相关功能。
 download_type: # 需要下载的类型。支持的参数:video,photo,document,audio,voice,animation。
 - video # 视频。
 - photo # 图片。
@@ -617,6 +618,7 @@ links: D:\path\where\your\link\files\save\content.txt # 链接地址写法如下
 max_retries:
   download: 5 # 最大的下载任务的重试次数。
   upload: 3 # 最大的上传任务的重试次数。
+download_file_mode: '0777' # 下载完成后的文件权限,使用八进制字符串。
 memory_download_limit: 0 # 内存下载容量上限(MB),0表示关闭;小于等于该大小的文件优先直接在内存中下载。
 video_filename_default_mode: new # 视频命名选择超时后的默认逻辑。支持:new,old。
 video_filename_prompt_timeout: 5 # 视频命名选择等待秒数,0表示不等待并直接使用默认逻辑。
@@ -637,9 +639,10 @@ temp_directory: F:\directory\temp\where\you\save # 缓存保存的目录（支�
 
 ### 视频命名逻辑说明：
 
-- `bot_allowed_users`用于设置允许使用机器人下载功能的额外Telegram用户ID列表；登录主账号始终允许使用，无需填写。
-- 示例:`bot_allowed_users: [123456789, 987654321]`。
-- 主账号也可以在机器人帮助页面点击`⚙️设置` -> `👥机器人白名单`添加或移除用户ID。
+- `bot_admin_users`用于设置额外管理员，拥有全部机器人功能；登录主账号始终为管理员。
+- `bot_allowed_users`用于设置普通用户，仅可创建下载任务、查看/取消自己的任务和选择自己的视频命名。
+- 管理员可在机器人帮助页面点击`⚙️设置` -> `👥机器人用户权限`管理两类用户。
+- `download_file_mode`用于统一下载完成后的文件权限；必须使用带引号的八进制字符串，例如`'0777'`。
 
 - `video_filename_default_mode`用于设置视频命名选择超时后的默认逻辑，`new`表示优先使用消息文本、说明或消息链接生成文件名，`old`表示使用Telegram媒体对象中的原始`file_name`生成文件名。
 - `video_filename_prompt_timeout`用于设置每个视频下载任务创建时等待选择的秒数；设置为`0`时不等待，直接使用`video_filename_default_mode`。
@@ -1431,7 +1434,8 @@ _**Docker环境运行配置文件模板参考（前提：需完全按照后续�
 api_hash: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 api_id: 'xxxxxxxx'
 bot_token: 123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11 # Docker运行推荐使用机器人，通过"电报机器人(bot_token)申请及使用教程"自行申请。
-bot_allowed_users: [] # 允许使用机器人下载功能的额外用户ID列表,登录主账号始终允许使用。
+bot_admin_users: [] # 机器人管理员用户ID列表,登录主账号始终为管理员。
+bot_allowed_users: [] # 机器人普通用户ID列表,仅允许使用下载相关功能。
 download_type:
 - video
 - photo
@@ -1445,6 +1449,7 @@ links: /app/TRMD/links.txt # 主机的路径为："config/links.txt"。
 max_retries:
   download: 5
   upload: 3
+download_file_mode: '0777' # 下载完成后的文件权限,使用八进制字符串。
 memory_download_limit: 0 # 内存下载容量上限(MB),0表示关闭。
 video_filename_default_mode: new # 视频命名选择超时后的默认逻辑。支持:new,old。
 video_filename_prompt_timeout: 5 # 视频命名选择等待秒数,0表示不等待并直接使用默认逻辑。

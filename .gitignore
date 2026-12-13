@@ -25,3 +25,5 @@ Pipfile
 # include files
 !rar.exe
 !requirements.txt
+!tests/
+!tests/test_*.py

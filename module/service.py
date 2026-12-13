@@ -87,12 +87,14 @@ class LinuxService:
 Description=Telegram Restricted Media Downloader
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
 WorkingDirectory={work_directory}
 ExecStart={exec_start}
-Restart=unless-stopped
+Restart=on-failure
 RestartSec=5
 Environment=TZ=Asia/Shanghai
 Environment=TERM=xterm-256color

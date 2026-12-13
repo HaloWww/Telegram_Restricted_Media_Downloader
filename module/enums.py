@@ -444,7 +444,7 @@ class Validator:
                     log.warning(f'意外的参数:"{api_id}",不是「纯数字」请重新输入!')
                     return False
             else:
-                log.warning(f'意外的参数,填写的"{api_id}"可能是「api_hash」,请填入正确的「api_id」!')
+                log.warning('输入的内容可能是「api_hash」，请填入正确的「api_id」。')
                 return False
         except (AttributeError, TypeError):
             log.error('手动编辑config.yaml时,api_id需要有引号!')
@@ -485,6 +485,8 @@ class Validator:
                         break
                     else:
                         log.warning(f'意外的参数:"{question}",支持的参数 - 「y|n」')
+                except EOFError:
+                    raise
                 except Exception as e:
                     log.error(f'意外的错误,原因:"{e}"')
                     break
@@ -709,6 +711,8 @@ class ProcessConfig:
                                     break
                                 else:
                                     log.warning(f'意外的参数:"{question}",支持的参数 - 「y|n」')
+                            except EOFError:
+                                raise
                             except Exception as e:
                                 log.error(f'意外的错误,原因:"{e}"')
                                 break
@@ -844,6 +848,8 @@ class GetStdioParams:
             timeout: int = 5
     ) -> str:
         """跨平台的输入超时后自动设置为默认值,报错时返回默认input。"""
+        if not sys.stdin or not sys.stdin.isatty():
+            return default
 
         def timeout_notice():
             console.print('\n输入超时,已自动设置为默认值。\n', style='#FF4689')
@@ -951,6 +957,8 @@ class GetStdioParams:
                         # 读取一个字符。
                         char = sys.stdin.read(1)
 
+                        if not char:
+                            return default
                         if char == '\r' or char == '\n':  # 回车键结束输入。
                             user_input = ''.join(input_buffer)
                             sys.stdout.write('\n')
@@ -1057,17 +1065,17 @@ class GetStdioParams:
     def get_api_hash(last_record: str, valid_length: int = 32) -> dict:
         while True:
             api_hash = console.input(
-                f'请输入「api_hash」上一次的记录是:「{last_record if last_record else GetStdioParams.UNDEFINED}」:').strip().lower()
+                '请输入「api_hash」' + ('（回车沿用上次的值）' if last_record else '') + '：', password=True).strip().lower()
             if api_hash == '' and last_record is not None:
                 api_hash = last_record
             if Validator.is_valid_api_hash(api_hash, valid_length):
-                console.print(f'已设置「api_hash」为:「{api_hash}」', style=ProcessConfig.stdio_style('api_hash'))
+                console.print('已设置「api_hash」。', style=ProcessConfig.stdio_style('api_hash'))
                 return {
                     'api_hash': api_hash,
                     'record_flag': True
                 }
             else:
-                log.warning(f'意外的参数:"{api_hash}",不是一个「{valid_length}位」的「值」!请重新输入!')
+                log.warning(f'「api_hash」应为 {valid_length} 位，请重新输入。')
 
     @staticmethod
     def get_enable_bot(valid_format: str = 'y|n') -> dict:
@@ -1086,17 +1094,17 @@ class GetStdioParams:
     def get_bot_token(last_record: str, valid_format: str = ':') -> dict:
         while True:
             bot_token = console.input(
-                f'请输入当前账号的「bot_token」上一次的记录是:「{last_record if last_record else GetStdioParams.UNDEFINED}」:').strip()
+                '请输入「bot_token」' + ('（回车沿用上次的值）' if last_record else '') + '：', password=True).strip()
             if bot_token == '' and last_record is not None:
                 bot_token = last_record
             if Validator.is_valid_bot_token(bot_token, valid_format):
-                console.print(f'已设置「bot_token」为:「{bot_token}」', style=ProcessConfig.stdio_style('bot_token'))
+                console.print('已设置「bot_token」。', style=ProcessConfig.stdio_style('bot_token'))
                 return {
                     'bot_token': bot_token,
                     'record_flag': True
                 }
             else:
-                log.warning(f'意外的参数:"{bot_token}",「bot_token」中需要包含":",请重新输入!')
+                log.warning('「bot_token」格式错误，请重新输入。')
 
     @staticmethod
     def get_links(last_record: str, valid_format: str = '.txt', enable_bot: bool = False) -> dict:
@@ -1131,6 +1139,8 @@ class GetStdioParams:
                 else:
                     log.warning(
                         f'意外的参数:"{links_file_path}",文件「必须存在」(区分大小写),请重新输入!')
+            except EOFError:
+                raise
             except Exception as e:
                 log.warning(
                     f'意外的参数:"{links_file_path}",文件路径必须以「{valid_format}」结尾,并且「必须存在」,请重新输入!{_t(KeyWord.REASON)}:"{e}"')
@@ -1182,6 +1192,8 @@ class GetStdioParams:
                     }
                 else:
                     log.warning(f'意外的参数:"{max_download_task}",任务数必须是「正整数」,请重新输入!')
+            except EOFError:
+                raise
             except Exception as e:
                 log.error(f'意外的错误,{_t(KeyWord.REASON)}:"{e}"')
 
@@ -1205,6 +1217,8 @@ class GetStdioParams:
                     }
                 else:
                     log.warning(f'意外的参数:"{max_retry_count}",最大重试次数必须是「正整数」,请重新输入!')
+            except EOFError:
+                raise
             except Exception as e:
                 log.error(f'意外的错误,{_t(KeyWord.REASON)}:"{e}"')
 
@@ -1276,6 +1290,8 @@ class GetStdioParams:
                 else:
                     log.warning(f'意外的参数:"{is_shutdown}",支持的参数 - 「{valid_format}」')
 
+            except EOFError:
+                raise
             except Exception as e:
                 log.error(f'意外的错误,{_t(KeyWord.REASON)}:"{e}"')
 
@@ -1378,6 +1394,8 @@ class GetStdioParams:
                     log.warning(f'意外的参数:"{port}",端口号必须在「{valid_format}」之间!')
             except ValueError:
                 log.warning(f'意外的参数:"{port}",请输入一个有效的整数!支持的参数 - 「{valid_format}」')
+            except EOFError:
+                raise
             except Exception as e:
                 log.error(f'意外的错误,{_t(KeyWord.REASON)}:"{e}"')
 
@@ -1390,7 +1408,7 @@ class GetStdioParams:
             is_proxy = console.input(f'代理是否需要「认证」? - 「{valid_format}」(默认n):').strip().lower()
             if is_proxy == 'y':
                 username = console.input('请输入「账号」:').strip()
-                password = console.input('请输入「密码」:').strip()
+                password = console.input('请输入「密码」:', password=True).strip()
                 console.print(f'已设置为:「代理需要认证」', style=style)
                 return {'username': username, 'password': password, 'record_flag': True}
             elif is_proxy in ('n', ''):

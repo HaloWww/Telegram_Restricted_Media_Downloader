@@ -359,7 +359,16 @@ class TelegramRestrictedMediaDownloaderClient(pyrogram.Client):
             port: Optional[int] = None,
             temporary: Optional[bool] = False
     ) -> "Session":
-        if dc_id is None:
+        if business_connection_id:
+            dc_id = self.business_connections.get(business_connection_id)
+            if dc_id is None:
+                connection = await self.session.invoke(
+                    raw.functions.account.GetBotBusinessConnection(
+                        connection_id=business_connection_id
+                    )
+                )
+                dc_id = self.business_connections[business_connection_id] = connection.updates[0].connection.dc_id
+        if not dc_id:
             dc_id = await self.storage.dc_id()
         if not hasattr(self, '_session_creation_locks'):
             self._session_creation_locks = {}
@@ -367,7 +376,7 @@ class TelegramRestrictedMediaDownloaderClient(pyrogram.Client):
         lock = self._session_creation_locks.setdefault((dc_id, is_media), asyncio.Lock())
         async with lock:
             return await self._create_session(
-                dc_id, is_media, is_cdn, business_connection_id,
+                dc_id, is_media, is_cdn,
                 export_authorization, server_address, port, temporary)
 
     async def _create_session(
@@ -375,27 +384,11 @@ class TelegramRestrictedMediaDownloaderClient(pyrogram.Client):
             dc_id: Optional[int] = None,
             is_media: Optional[bool] = False,
             is_cdn: Optional[bool] = False,
-            business_connection_id: Optional[str] = None,
             export_authorization: Optional[bool] = True,
             server_address: Optional[str] = None,
             port: Optional[int] = None,
             temporary: Optional[bool] = False
     ) -> "Session":
-        if not dc_id:
-            dc_id = await self.storage.dc_id()
-
-        if business_connection_id:
-            dc_id = self.business_connections.get(business_connection_id)
-
-            if dc_id is None:
-                connection = await self.session.invoke(
-                    raw.functions.account.GetBotBusinessConnection(
-                        connection_id=business_connection_id
-                    )
-                )
-
-                dc_id = self.business_connections[business_connection_id] = connection.updates[0].connection.dc_id
-
         is_current_dc = await self.storage.dc_id() == dc_id
 
         if not temporary and is_current_dc and not is_media:
@@ -715,58 +708,30 @@ class TelegramRestrictedMediaDownloaderSession(Session):
             sleep_threshold: float = SLEEP_THRESHOLD,
             retry_delay: float = RETRY_DELAY
     ):
-        try:
-            await asyncio.wait_for(self.is_started.wait(), self.WAIT_TIMEOUT)
-        except asyncio.TimeoutError:
-            pass
-
         if isinstance(
                 query, (raw.functions.InvokeWithoutUpdates, raw.functions.InvokeWithTakeout)
         ):
             inner_query = query.query
         else:
             inner_query = query
-        reconnect_delay: int = 5
-        max_reconnect_delay: int = 60
         query_name = '.'.join(inner_query.QUALNAME.split('.')[1:])
-        while True:
-            for attempt in range(1, retries + 1):
-                try:
-                    return await self.send(query, timeout=timeout)
-                except (FloodWait, FloodPremiumWait) as e:
-                    amount = e.value
-
-                    if amount > sleep_threshold >= 0:
-                        raise
-                    log.info(
-                        '[%s] Waiting for %s seconds before continuing (required by "%s")',
-                        self.client.name,
-                        amount,
-                        query_name,
-                    )
-                    console.log(
-                        f'[{self.client.name}]请求频繁,"{query_name}"要求等待{amount}秒后继续运行。',
-                        style='#FF4689'
-                    )
-
-                    await asyncio.sleep(amount)
-                except (OSError, InternalServerError, ServiceUnavailable) as e:
-                    log.info(
-                        '[%s] Retrying "%s" due to: %s', attempt, query_name, str(e) or repr(e)
-                    )
-                    console.log(
-                        f'[{attempt}/{retries}]由于"{str(e) or repr(e)}"导致无法调用"{query_name}",正在尝试重连。',
-                        style='#FF4689'
-                    )
-
-                    await asyncio.sleep(retry_delay)
-
-            wait_time: int = min(reconnect_delay, max_reconnect_delay)
-            log.error(f'经{retries}次尝试后仍无法调用"{query_name}",请检查网络环境,等待{wait_time}秒后重新尝试。')
-            await asyncio.sleep(wait_time)
-            console.log(f'已等待{wait_time}秒,重新尝试重连。', style='#B1DB74')
-            if reconnect_delay < max_reconnect_delay:
-                reconnect_delay += 5
+        attempts = max(1, retries)
+        for attempt in range(1, attempts + 1):
+            # During a reconnect the old transport may already be closed.
+            # If it never recovers, return the slot to the file retry scheduler.
+            await asyncio.wait_for(self.is_started.wait(), self.WAIT_TIMEOUT)
+            try:
+                return await self.send(query, timeout=timeout)
+            except (FloodWait, FloodPremiumWait) as e:
+                if e.value > sleep_threshold >= 0 or attempt == attempts:
+                    raise
+                log.info('[%s] "%s" 请求频繁，等待 %s 秒', self.client.name, query_name, e.value)
+                await asyncio.sleep(e.value)
+            except (OSError, InternalServerError, ServiceUnavailable) as e:
+                if attempt == attempts:
+                    raise
+                log.info('[%s/%s] 重试 "%s"：%r', attempt, attempts, query_name, e)
+                await asyncio.sleep(retry_delay)
 
     async def send(
             self,
@@ -793,19 +758,13 @@ class TelegramRestrictedMediaDownloaderSession(Session):
                 self.auth_key_id
             )
 
-            try:
-                await self.connection.send(payload)
-            except OSError as e:
-                self.results.pop(msg_id, None)
-                raise e
+            # A stalled socket drain must not hold the transport lock forever.
+            await asyncio.wait_for(self.connection.send(payload), timeout)
 
             if wait_response:
-                try:
-                    await asyncio.wait_for(self.results[msg_id].event.wait(), timeout)
-                except asyncio.TimeoutError:
-                    pass
-
-                result = self.results.pop(msg_id).value
+                pending = self.results[msg_id]
+                await asyncio.wait_for(pending.event.wait(), timeout)
+                result = pending.value
 
                 if result is None:
                     raise TimeoutError('请求超时')

@@ -14,5 +14,6 @@ dependencies = [
     "pyyaml>=6.0.3",
     "qrcode>=8.2",
     "rich==14.2.0",
-    "tgcrypto>=1.2.5",
+    "TgCrypto-pyrofork==1.2.8; platform_system == 'Linux' and platform_machine == 'x86_64'",
+    "tgcrypto>=1.2.5; platform_system != 'Linux' or platform_machine != 'x86_64'",
 ]
