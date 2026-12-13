@@ -7,6 +7,7 @@ import os
 import socket
 import tempfile
 import platform
+import shlex
 import subprocess
 
 from module import (
@@ -72,22 +73,7 @@ class Web(TTYD, TMUX):
                     ] + get_subprocess_args(self.main_file)
         if self.platform == 'Windows':
             cmd.remove('--writable')
-        log.info(f'通过浏览器运行,命令:"{cmd}"。')
-        process = subprocess.Popen(cmd, env=env, stdout=file_handler.stream, stderr=file_handler.stream)
-        os.environ[ENVIRON.TRMD_WEB_PID] = str(process.pid)
-        PanelTable(
-            title='Web配置',
-            header=('属性', '内容'),
-            data=[
-                [_t(WebMeta.IP), self.ip],
-                [_t(WebMeta.PORT), self.port],
-                [_t(WebMeta.USERNAME), self.username],
-                [_t(WebMeta.PASSWORD), self.password],
-                ['访问链接', f'{self.protocol}://{self.ip}:{self.port}']
-            ],
-            show_lines=True
-        ).print_meta()
-        log.info(f'通过浏览器运行,子进程pid:{os.environ.get(ENVIRON.TRMD_WEB_PID)},已写入系统环境变量。')
+        self._run_terminal(cmd, env)
 
     def run_session(self):
         env: dict = os.environ.copy()
@@ -103,8 +89,9 @@ class Web(TTYD, TMUX):
             '--browser'
         ]
         session_name: str = 'ttyd_session'
-        args: str = ' '.join(get_subprocess_args(main_file=self.main_file))
+        argv = get_subprocess_args(main_file=self.main_file)
         if self.platform == 'Windows':
+            args = subprocess.list2cmdline(argv)
             cmd.remove('--writable')
             # Windows (tmux): 检查会话是否存在。
             result = subprocess.run(
@@ -134,8 +121,7 @@ class Web(TTYD, TMUX):
                 # 会话存在，直接启动psmux（不带任何参数）。
                 # 根据psmux文档，不带命令时会自动附加到会话或创建新会话。
                 # 设置环境变量指定默认会话名。
-                cmd_env = env.copy()
-                cmd_env[ENVIRON.PSMUX_SESSION_NAME] = session_name
+                env[ENVIRON.PSMUX_SESSION_NAME] = session_name
                 cmd.extend([self.tmux_path])
                 log.info(f'tmux使用会话:"{session_name}"。')
             else:
@@ -143,22 +129,18 @@ class Web(TTYD, TMUX):
                 cmd.extend([self.tmux_path, 'new-session', '-s', session_name, 'cmd', '/k'])
                 log.warning(f'无法创建tmux会话,使用简单的cmd会话。')
         else:
-            shell_cmd = rf'''
-            {self.tmux_path} new -A -s {session_name} -e TERM=xterm-256color \; \
-                set-option -g mouse on \; \
-                set-option -g default-terminal "xterm-256color" \; \
-                send-keys "{args}" C-m
-            '''
-            cmd.extend(
-                ['sh', '-c', shell_cmd]
-            )
-        log.info(f'通过浏览器运行,命令:"{cmd}"。')
+            # tmux runs the command only on creation. Reconnecting must not
+            # inject keystrokes into a running downloader or login prompt.
+            cmd.extend([self.tmux_path, 'new-session', '-A', '-s', session_name,
+                        '-e', 'TERM=xterm-256color', '-e', f'{ENVIRON.TRMD_WEB_PID}={os.getpid()}',
+                        'exec ' + shlex.join(argv), ';', 'set-option', '-t', session_name, 'mouse', 'on'])
+        self._run_terminal(cmd, env, session_name)
+
+    def _run_terminal(self, cmd, env, session_name=None):
+        # Keep the one-file extraction directory alive until ttyd exits.
         process = None
         try:
-            # 根据平台使用不同的环境变量。
-            use_env = cmd_env if self.platform == 'Windows' and 'cmd_env' in locals() else env
-            process = subprocess.Popen(cmd, env=use_env, stdout=file_handler.stream, stderr=file_handler.stream)
-            os.environ[ENVIRON.TRMD_WEB_PID] = str(process.pid)
+            process = subprocess.Popen(cmd, env=env, stdout=file_handler.stream, stderr=file_handler.stream)
             PanelTable(
                 title='Web配置',
                 header=('属性', '内容'),
@@ -171,8 +153,9 @@ class Web(TTYD, TMUX):
                 ],
                 show_lines=True
             ).print_meta()
-            log.info(f'通过浏览器运行,子进程pid:{os.environ.get(ENVIRON.TRMD_WEB_PID)},已写入系统环境变量。')
-            process.wait()
+            log.info(f'Web 终端已启动，子进程 PID 为 {process.pid}。')
+            if process.wait() != 0:
+                raise RuntimeError(f'Web 终端异常退出，退出码为 {process.returncode}')
         except KeyboardInterrupt:
             if process and process.poll() is None:
                 process.terminate()
@@ -180,6 +163,9 @@ class Web(TTYD, TMUX):
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
+                    process.wait()
+            if not session_name:
+                return
             result = subprocess.run(
                 [self.tmux_path, 'has-session', '-t', session_name],
                 capture_output=True

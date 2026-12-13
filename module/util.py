@@ -8,7 +8,7 @@ import re
 import sys
 import stat
 import string
-import random
+import secrets
 
 from typing import Tuple, List, Union, Optional
 
@@ -183,10 +183,12 @@ async def get_message_by_link(
                     continue
             comment_message.append(comment)
     message = await client.get_messages(chat_id=chat_id, message_ids=message_id)
-    is_group, group_message = await __is_group(message)
-    if single_link:
-        is_group = False
-        group_message: Union[list, None] = None
+    if not message or getattr(message, 'empty', False):
+        raise MsgIdInvalid('The message does not exist.')
+    if single_link or not getattr(message, 'media_group_id', None):
+        is_group, group_message = False, None
+    else:
+        is_group, group_message = await __is_group(message)
     if is_group or comment_message:  # 组或评论区。
         try:  # v1.1.2解决当group返回None时出现comment无法下载的问题。
             group_message.extend(comment_message) if comment_message else None
@@ -339,7 +341,10 @@ def add_executable_permission(file_path: str) -> bool:
 
 def get_subprocess_args(main_file: str) -> list:
     """获取子进程参数列表。"""
-    args = [sys.argv[0]] if '__compiled__' in globals() else [sys.executable, main_file]
+    if getattr(sys, 'frozen', False):
+        args = [sys.executable]
+    else:
+        args = [sys.argv[0]] if '__compiled__' in globals() else [sys.executable, main_file]
     # 添加非web参数
     if PARSE_ARGS.quiet:
         args.append('--quiet')
@@ -351,14 +356,16 @@ def get_subprocess_args(main_file: str) -> list:
         args.extend(['--temp', PARSE_ARGS.temp])
     if PARSE_ARGS.memory is not None:
         args.extend(['--memory', str(PARSE_ARGS.memory)])
+    if PARSE_ARGS.debug_log:
+        args.extend(['--debug-log', PARSE_ARGS.debug_log])
 
     return args
 
 
 def gen_random_credential() -> dict:
     chars = string.ascii_letters + string.digits
-    username = ''.join(random.choices(chars, k=8))
-    password = ''.join(random.choices(chars, k=12))
+    username = ''.join(secrets.choice(chars) for _ in range(8))
+    password = ''.join(secrets.choice(chars) for _ in range(12))
     return {
         'username': username,
         'password': password
@@ -373,7 +380,8 @@ def check_environ() -> None:
 
 
 def is_nuitka() -> bool:
-    return '__compiled__' in globals()
+    """Whether resources are bundled beside the entry script."""
+    return '__compiled__' in globals() or getattr(sys, 'frozen', False)
 
 
 def is_docker() -> bool:

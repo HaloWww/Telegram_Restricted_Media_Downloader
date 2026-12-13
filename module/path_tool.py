@@ -4,6 +4,8 @@
 # Time:2023/11/13 20:34:13
 # File:path_tool.py
 import os
+import errno
+import tempfile
 import re
 import struct
 import hashlib
@@ -42,7 +44,7 @@ def split_path(path: str) -> dict:
 
 def __is_exist(file_path: str) -> bool:
     """判断文件路径是否存在。"""
-    return not os.path.isdir(file_path) and os.path.exists(file_path)
+    return not os.path.islink(file_path) and os.path.isfile(file_path)
 
 
 def compare_file_size(a_size: int, b_size: int) -> bool:
@@ -158,9 +160,9 @@ def safe_replace(origin_file: str, overwrite_file: str) -> dict:
     try:
         os.replace(origin_file, overwrite_file)
     except OSError as e:
-        if 'Invalid cross-device link' in str(e):
+        if e.errno == errno.EXDEV:
             try:
-                shutil.move(origin_file, overwrite_file)
+                _copy_across_devices(origin_file, overwrite_file, overwrite=True)
             except Exception as e2:
                 e_code = f'移动文件失败,原因:"{e2}"'
         else:
@@ -169,21 +171,57 @@ def safe_replace(origin_file: str, overwrite_file: str) -> dict:
     return {'e_code': e_code}
 
 
+def _publish_file(source: str, target: str) -> None:
+    """Publish on one filesystem, leaving a competing download untouched."""
+    if os.name == 'nt':
+        os.rename(source, target)  # Windows refuses to overwrite an existing file.
+        return
+    try:
+        os.link(source, target)
+    except OSError as error:
+        if error.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS, errno.EMLINK):
+            raise
+        # Some NAS shares do not support hard links. Reserve the name first.
+        with open(target, 'xb'):
+            pass
+        try:
+            os.replace(source, target)
+        except BaseException:
+            os.unlink(target)
+            raise
+    else:
+        os.unlink(source)
+
+
+def _copy_across_devices(source: str, target: str, overwrite: bool = False) -> None:
+    # A partial copy must not block retries or be visible as a finished media file.
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(target) or '.', prefix='.trmd-',
+                                     suffix='.part', delete_on_close=False) as staging:
+        staging.close()
+        shutil.copy2(source, staging.name)
+        if os.path.getsize(staging.name) != os.path.getsize(source):
+            raise OSError('跨盘复制后文件大小不一致')
+        if overwrite:
+            os.replace(staging.name, target)
+        else:
+            _publish_file(staging.name, target)
+    os.unlink(source)
+
+
 def move_to_save_directory(temp_file_path: str, save_directory: str) -> dict:
     """移动文件到指定路径。"""
     try:
         os.makedirs(save_directory, exist_ok=True)
-        if os.path.isdir(save_directory):
-            file_name: str = split_path(temp_file_path).get('file_name')
-            if os.path.exists(os.path.join(save_directory, file_name)):
-                return {'e_code': f'"{file_name}"已存在于保存路径无法移动,请手动解决冲突。'}
-            shutil.move(temp_file_path, save_directory)
-            return {'e_code': None}
-        else:
-            save_directory: str = os.path.join(os.getcwd(), 'downloads')
-            os.makedirs(save_directory, exist_ok=True)
-            shutil.move(temp_file_path, save_directory)
-            return {'e_code': f'"{save_directory}"不是一个目录,已将文件下载到默认目录。'}
+        target = os.path.join(save_directory, os.path.basename(temp_file_path))
+        if os.path.lexists(target):
+            return {'e_code': f'"{target}"已存在于保存路径无法移动,请手动解决冲突。'}
+        try:
+            _publish_file(temp_file_path, target)
+        except OSError as error:
+            if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
+                raise
+            _copy_across_devices(temp_file_path, target)
+        return {'e_code': None}
     except FileExistsError as e:
         return {'e_code': f'"{save_directory}"已存在,不能重复保存,原因:"{e}'}
     except PermissionError as e:
@@ -203,6 +241,7 @@ def get_extension(file_id: str, mime_type: str, dot: bool = True) -> str:
         return 'unknown'
 
     file_type = __get_file_type(file_id)
+    mime_type = mime_type or ''
 
     guessed_extension = __guess_extension(mime_type)
 

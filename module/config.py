@@ -3,11 +3,16 @@
 # Software:PyCharm
 # Time:2025/2/25 1:32
 # File:config.py
+import errno
 import os
+import shutil
+import stat
 import sys
 import logging
 import datetime
 import subprocess
+import tempfile
+from copy import deepcopy
 
 from typing import Union
 
@@ -24,15 +29,43 @@ from module import (
 )
 from module.language import _t
 from module.parser import PARSE_ARGS
-from module.path_tool import (
-    gen_backup_config,
-    safe_scan_directory_file
-)
+from module.path_tool import safe_scan_directory_file
 from module.enums import (
     KeyWord,
     GetStdioParams,
     ProcessConfig
 )
+
+
+def _write_yaml(path: str, config: dict) -> None:
+    """先写同目录的临时文件，避免更新中断时截断现有配置。"""
+    target = os.path.realpath(path)
+    data = yaml.dump(config, Dumper=CustomDumper, allow_unicode=True).encode('utf-8')
+    try:
+        previous = os.stat(target)
+    except FileNotFoundError:
+        previous = None
+
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), delete_on_close=False) as temp:
+        temp.write(data)
+        temp.flush()
+        if previous is not None:
+            if hasattr(os, 'fchown') and (previous.st_uid, previous.st_gid) != (os.geteuid(), os.getegid()):
+                os.fchown(temp.fileno(), previous.st_uid, previous.st_gid)
+            os.chmod(temp.name, stat.S_IMODE(previous.st_mode))
+        os.fsync(temp.fileno())
+        temp.close()
+        try:
+            os.replace(temp.name, target)
+        except OSError as exc:
+            if exc.errno != errno.EBUSY or previous is None:
+                raise
+            # Docker 单文件挂载点不能替换 inode。仅在这种情况下原地更新。
+            with open(target, 'r+b') as mounted:
+                mounted.write(data)
+                mounted.truncate()
+                mounted.flush()
+                os.fsync(mounted.fileno())
 
 
 class BaseConfig:
@@ -41,15 +74,16 @@ class BaseConfig:
     TEMPLATE: dict = {}
 
     def __init__(self):
-        self.config: dict = self.TEMPLATE.copy()
+        self.config: dict = deepcopy(self.TEMPLATE)
         self.config_path: str = self.PATH
+        self._loaded_version = None
 
     @staticmethod
     def add_missing_keys(target, template, log_message) -> None:
         """添加缺失的配置文件参数。"""
         for key, value in template.items():
             if key not in target:
-                target[key] = value
+                target[key] = deepcopy(value)
                 console.log(log_message.format(key))
 
     @staticmethod
@@ -60,67 +94,60 @@ class BaseConfig:
             target.pop(key)
             console.log(log_message.format(key))
 
-    def process_nesting(self, param_name: Union[str, dict], config):
-        param_template = self.TEMPLATE.get(param_name)
-        param_length = len(param_template)
+    def process_nesting(self, param_name: str, config: dict, **kwargs):
         if param_name in config:
             param_template = self.TEMPLATE.get(param_name)
             param_config = config.get(param_name)
-            if not isinstance(param_config, dict) or (
-                    isinstance(param_config, dict) and len(param_config) != param_length):
+            if not isinstance(param_config, dict):
                 param_config: dict = {}
                 config[param_name] = param_config
             self.add_missing_keys(
                 target=param_config,
                 template=param_template,
                 log_message='"{}"'
-                            f'不在{param_name}配置文件中,已添加。'
+                            f'不在{param_name}配置文件中,已添加。',
+                **kwargs
             )
             self.remove_extra_keys(
                 target=param_config,
                 template=param_template,
                 log_message='"{}"'
-                            f'不在{param_name}配置文件中,已删除。'
+                            f'不在{param_name}配置文件中,已删除。',
+                **kwargs
             )
 
-    def __check_params(self, config: dict) -> None:
-        """检查配置文件的参数是否完整。"""
-        # 如果 config 为 None，初始化为一个空字典。
-        if config is None:
-            config = {}
+    @staticmethod
+    def _version(info):
+        return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-        # 处理父级参数。
-        self.add_missing_keys(target=config, template=self.TEMPLATE, log_message='"{}"不在全局配置文件中,已添加。')
-        # 删除父级模板中没有的字段。
-        self.remove_extra_keys(config, self.TEMPLATE, '"{}"不在模板中,已删除。')
-
-        if config != self.config:
-            self.config = config
-            self.save_config(self.config)
-
-    def load_config(self) -> None:
-        """加载全局配置文件。"""
+    def load_config(self) -> bool:
+        """全局设置支持运行时修改，连续完成多项下载时只解析一次未变化的文件。"""
         try:
-            if not os.path.exists(self.PATH):
-                with open(file=self.PATH, mode='w', encoding='UTF-8') as f:
-                    yaml.dump(self.TEMPLATE, f, Dumper=CustomDumper)
-                return
+            try:
+                version = self._version(os.stat(self.PATH))
+            except FileNotFoundError:
+                _write_yaml(self.PATH, self.config)
+                return False
+            if self._loaded_version == version:
+                return False
+            # Compare path metadata consistently. On Windows fstat and stat
+            # can disagree on the file ID even when the file has not changed.
+            # A replacement after the stat triggers another read next time.
             with open(file=self.PATH, mode='r', encoding='UTF-8') as f:
                 config = yaml.safe_load(f)
-                if config:
-                    self.config = config
-                else:
-                    raise ValueError('The file is empty or has invalid format.')
-        except Exception as e:
-            log.error(f'检测到无效或损坏的全局配置文件。已生成新的模板文件. . .{_t(KeyWord.REASON)}:"{e}"')
-            self.config: dict = self.TEMPLATE.copy()
-            self.save_config(self.config)
+            if not isinstance(config, dict):
+                raise ValueError('The file is empty or has invalid format.')
+            self.config = config
+            self._loaded_version = version
+            return True
+        except (OSError, ValueError, yaml.YAMLError) as e:
+            log.error(f'读取全局配置文件失败，继续使用当前配置。{_t(KeyWord.REASON)}:"{e}"')
+            return False
 
     def save_config(self, config: dict) -> None:
         """保存配置文件。"""
         try:
-            with open(file=self.config_path, mode='w', encoding='UTF-8') as f:
-                yaml.dump(config, f)
+            _write_yaml(self.config_path, config)
             log.info('全局配置文件已保存。')
         except Exception as e:
             log.error(f'保存全局配置文件失败,{_t(KeyWord.REASON)}:"{e}"')
@@ -155,6 +182,7 @@ class UserConfig(BaseConfig):
         'links': None,
         'save_directory': None,  # v1.3.0 将配置文件中save_path的参数名修改为save_directory。
         'temp_directory': None,
+        'download_file_mode': '0777',  # 下载完成后的文件权限,使用八进制字符串。
         'memory_download_limit': 0,  # 内存下载容量上限(MB),0为关闭。
         'video_filename_default_mode': 'new',  # 视频命名默认逻辑:new或old。
         'video_filename_prompt_timeout': 5,  # 视频命名选择等待秒数,0为不等待。
@@ -186,11 +214,11 @@ class UserConfig(BaseConfig):
         self.record_dtype: set = set()
         self.record_flag: bool = False
         self.modified: bool = False
-        self.get_last_history_record()
+        if not PARSE_ARGS.quiet or (sys.stdin and sys.stdin.isatty()):
+            self.get_last_history_record()
         self.is_change_account: bool = True
         self.re_config: bool = False
-        self.config_guide()
-        self.config: dict = self.load_config()  # v1.3.0 修复重复询问重新配置文件。
+        self.config = self.config_guide()
         self.api_hash = self.config.get('api_hash')
         self.api_id = self.config.get('api_id')
         self.bot_token = self.config.get('bot_token')
@@ -202,16 +230,17 @@ class UserConfig(BaseConfig):
         self.download_type: list = self.config.get('download_type')
         self.is_shutdown: bool = self.config.get('is_shutdown')
         self.links: str = self.config.get('links')
-        self.max_download_task: int = self.config.get('max_tasks', {'download': 3}).get('download')
-        self.max_download_retries: int = self.config.get('max_retries', {'download': 5}).get('download')
-        self.max_upload_task: int = (self.config.get('max_tasks') or {}).get('upload', 3) or 3
-        self.max_upload_retries: int = (self.config.get('max_retries') or {}).get('upload', 3) or 3
+        self.max_download_task: int = self.config['max_tasks']['download']
+        self.max_download_retries: int = self.config['max_retries']['download']
+        self.max_upload_task: int = self.config['max_tasks']['upload']
+        self.max_upload_retries: int = self.config['max_retries']['upload']
         self.proxy: dict = self.config.get('proxy', {})
         self.enable_proxy: bool = self.proxy.get('enable_proxy', False)
         self.save_directory: str = self.config.get('save_directory')
         self.work_directory: str = PARSE_ARGS.session or (
                 self.config.get('session_directory') or UserConfig.WORK_DIRECTORY)
         self.temp_directory: str = PARSE_ARGS.temp or (self.config.get('temp_directory') or UserConfig.TEMP_DIRECTORY)
+        self.download_file_mode: int = self.normalize_download_file_mode(self.config.get('download_file_mode'))
         self.memory_download_limit: int = self.normalize_memory_download_limit(
             self.config.get('memory_download_limit'))
         self.memory_download_limit_bytes: int = self.memory_download_limit * 1024 * 1024
@@ -219,6 +248,17 @@ class UserConfig(BaseConfig):
             self.config.get('video_filename_default_mode'))
         self.video_filename_prompt_timeout: int = self.normalize_video_filename_prompt_timeout(
             self.config.get('video_filename_prompt_timeout'))
+
+    @staticmethod
+    def normalize_download_file_mode(value) -> int:
+        try:
+            if isinstance(value, int) and 0 <= value <= 0o777:
+                mode = value
+            else:
+                mode = int(str(value or '0777').strip(), 8)
+        except (TypeError, ValueError):
+            return 0o777
+        return mode if 0 <= mode <= 0o7777 else 0o777
 
     @staticmethod
     def normalize_memory_download_limit(value) -> int:
@@ -322,7 +362,7 @@ class UserConfig(BaseConfig):
         """添加缺失的配置文件参数。"""
         for key, value in template.items():
             if key not in target:
-                target[key] = value
+                target[key] = deepcopy(value)
                 if not history:
                     console.log(log_message.format(key))
                     self.modified = True
@@ -335,6 +375,7 @@ class UserConfig(BaseConfig):
             target.pop(key)
             if not history:
                 console.log(log_message.format(key))
+                self.modified = True
                 self.record_flag = True
 
     def __check_params(self, config: dict, history=False) -> dict:
@@ -351,9 +392,8 @@ class UserConfig(BaseConfig):
             history=history
         )
 
-        self.process_nesting(param_name='proxy', config=config)
-        self.process_nesting(param_name='max_tasks', config=config)
-        self.process_nesting(param_name='max_retries', config=config)
+        for name in ('proxy', 'max_tasks', 'max_retries'):
+            self.process_nesting(param_name=name, config=config, history=history)
 
         # 删除父级模板中没有的字段。
         self.remove_extra_keys(
@@ -366,36 +406,20 @@ class UserConfig(BaseConfig):
         return config
 
     def load_config(self) -> dict:
-        """加载一次当前的配置文件,并附带合法性验证、缺失参数的检测以及各种异常时的处理措施。"""
-        config: dict = UserConfig.TEMPLATE.copy()
+        """升级缺失的字段，保留现有设置。损坏的文件不自动覆盖。"""
         try:
-            if not os.path.exists(self.config_path):
-                with open(file=self.config_path, mode='w', encoding='UTF-8') as f:
-                    yaml.dump(UserConfig.TEMPLATE, f, Dumper=CustomDumper)
-                console.log('未找到配置文件,已生成新的模板文件. . .')
-                self.re_config = True  # v1.3.4 修复配置文件不存在时,无法重新生成配置文件的问题。
             with open(self.config_path, 'r', encoding='UTF-8') as f:
-                config: dict = yaml.safe_load(f)  # v1.1.4 加入对每个字段的完整性检测。
-            compare_config: dict = config.copy() if config else {}
-            config: dict = self.__check_params(config) if compare_config else None
-            if config != compare_config or config == UserConfig.TEMPLATE:  # v1.3.4 修复配置文件所有参数都为空时报错问题。
-                self.re_config = True
-        except UnicodeDecodeError as e:  # v1.1.3 加入配置文件路径是中文或特殊字符时的错误提示,由于nuitka打包的性质决定,
-            # 中文路径无法被打包好的二进制文件识别,故在配置文件时无论是链接路径还是媒体保存路径都请使用英文命名。
-            self.re_config = True
-            log.error(
-                f'读取配置文件遇到编码错误,可能保存路径中包含中文或特殊字符的文件夹。已生成新的模板文件. . .{_t(KeyWord.REASON)}:"{e}"')
-            self.backup_config(config, error_config=self.re_config)
-        except Exception as e:
-            self.re_config = True
-            console.print('「注意」链接路径和保存路径不能有引号!', style='#B1DB74')
-            log.error(f'检测到无效或损坏的配置文件。已生成新的模板文件. . .{_t(KeyWord.REASON)}:"{e}"')
-            self.backup_config(config, error_config=self.re_config)
-        finally:
-            if config is None:
-                self.re_config = True
-                log.warning('检测到空的配置文件。已生成新的模板文件. . .')
-                config: dict = UserConfig.TEMPLATE.copy()
+                config = yaml.safe_load(f)
+        except FileNotFoundError:
+            config = deepcopy(self.TEMPLATE)
+            _write_yaml(self.config_path, config)
+            console.log('未找到配置文件,已生成新的模板文件。')
+        except (UnicodeDecodeError, yaml.YAMLError):
+            raise ValueError(f'无法解析配置文件 "{self.config_path}"，请检查 UTF-8 编码和 YAML 格式。') from None
+        if config is not None and not isinstance(config, dict):
+            raise ValueError(f'配置文件 "{self.config_path}" 的顶层必须是键值映射。')
+        config = self.__check_params(config)
+        self.re_config = config == self.TEMPLATE
         return config
 
     def backup_config(
@@ -406,19 +430,29 @@ class UserConfig(BaseConfig):
     ) -> None:  # v1.2.9 更正backup_config参数类型。
         """备份当前的配置文件。"""
         if backup_config != UserConfig.TEMPLATE or force:  # v1.2.9 修复比较变量错误的问题。
-            backup_path: str = gen_backup_config(
-                old_path=self.config_path,
-                absolute_backup_dir=UserConfig.ABSOLUTE_BACKUP_DIRECTORY,
-                error_config=error_config
-            )
+            # 备份时保留原文件与软链接，避免中断交互后找不到原配置。
+            os.makedirs(UserConfig.ABSOLUTE_BACKUP_DIRECTORY, exist_ok=True)
+            prefix = 'error_history_' if error_config else 'history_'
+            timestamp = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+            backup_path = os.path.join(UserConfig.ABSOLUTE_BACKUP_DIRECTORY, f'{prefix}{timestamp}_config.yaml')
+            shutil.copy2(self.config_path, backup_path)
             console.log(f'原来的配置文件已备份至"{backup_path}"', style='#B1DB74')
         else:
             console.log('配置文件与模板文件完全一致,无需备份。')
 
-    def config_guide(self) -> None:
+    def config_guide(self) -> dict:
         """引导用户以交互式的方式修改、保存配置文件。"""
         exit_flag: bool = False
         pre_load_config: dict = self.load_config()
+        initial = deepcopy(pre_load_config)
+        if (PARSE_ARGS.quiet or not sys.stdin or not sys.stdin.isatty()) and not self.re_config:
+            # 旧版本缺少这些可选项时沿用交互向导的默认值。
+            if pre_load_config['max_tasks']['download'] is None:
+                pre_load_config['max_tasks']['download'] = 3
+            if pre_load_config['max_retries']['download'] is None:
+                pre_load_config['max_retries']['download'] = 5
+            if pre_load_config['is_shutdown'] is None:
+                pre_load_config['is_shutdown'] = False
         gsp = GetStdioParams()
         # v1.1.0 更替api_id和api_hash位置,与telegram申请的api位置对应以免输错。
         try:
@@ -428,8 +462,8 @@ class UserConfig(BaseConfig):
                 if re_config:
                     # 缓存原有的session_directory，防止重新配置时丢失。
                     origin_session_directory = pre_load_config.get('session_directory')
-                    pre_load_config: dict = UserConfig.TEMPLATE.copy()
                     self.backup_config(backup_config=pre_load_config, error_config=False, force=True)
+                    pre_load_config = deepcopy(UserConfig.TEMPLATE)
                     self.get_last_history_record()  # 更新到上次填写的记录。
                     if not PARSE_ARGS.session:
                         self.is_change_account = gsp.get_is_change_account(valid_format='y|n').get(
@@ -453,6 +487,7 @@ class UserConfig(BaseConfig):
                 'download')
             _download_type: Union[list, None] = pre_load_config.get('download_type')
             _is_shutdown: Union[bool, None] = pre_load_config.get('is_shutdown')
+            _download_file_mode: int = self.normalize_download_file_mode(pre_load_config.get('download_file_mode'))
             _memory_download_limit: int = self.normalize_memory_download_limit(
                 pre_load_config.get('memory_download_limit'))
             _video_filename_default_mode: str = self.normalize_video_filename_default_mode(
@@ -494,7 +529,7 @@ class UserConfig(BaseConfig):
                     if record_flag:
                         self.record_flag = record_flag
                         pre_load_config['bot_token'] = bot_token
-            if not _links or not _bot_token and self.re_config:
+            if not _links and not _bot_token:
                 links, record_flag = gsp.get_links(
                     last_record=self.last_record.get('links'),
                     valid_format='.txt',
@@ -514,7 +549,7 @@ class UserConfig(BaseConfig):
                 if record_flag:
                     self.record_flag = record_flag
                     pre_load_config.get('max_tasks')['download'] = max_download_task
-            if not _max_download_retries or self.re_config:
+            if _max_download_retries is None or self.re_config:
                 max_retry_count, record_flag = gsp.get_max_retry_count(
                     last_record=self.last_record.get('max_retries', {'download': 5}).get('download')).values()
                 if record_flag:
@@ -601,19 +636,16 @@ class UserConfig(BaseConfig):
                 exit_flag: bool = True
         if exit_flag:
             raise SystemExit(0)
-        pre_load_config.get(
-            'max_tasks',
-            {
-                'download': _max_download_task,
-                'upload': 3
-            }
-        )['upload'] = (pre_load_config.get('max_tasks') or {}).get('upload', 3) or 3
-        pre_load_config.get(
-            'max_retries',
-            {
-                'download': _max_download_retries,
-                'upload': 3}
-        )['upload'] = (pre_load_config.get('max_retries') or {}).get('upload', 3) or 3
+        for name in ('max_tasks', 'max_retries'):
+            settings = pre_load_config[name]
+            if not settings['upload']:
+                settings['upload'] = 3
+            for direction in ('download', 'upload'):
+                minimum = 0 if (name, direction) == ('max_retries', 'download') else 1
+                value = settings[direction]
+                if not str(value).strip().isdecimal() or int(value) < minimum:
+                    raise ValueError(f'配置项 {name}.{direction} 必须是大于等于 {minimum} 的整数。')
+                settings[direction] = int(value)
         if not PARSE_ARGS.session:
             _session_directory = pre_load_config.get(
                 'session_directory',
@@ -631,17 +663,19 @@ class UserConfig(BaseConfig):
             pre_load_config['temp_directory'] = PARSE_ARGS.temp
         pre_load_config['memory_download_limit'] = self.normalize_memory_download_limit(
             PARSE_ARGS.memory if PARSE_ARGS.memory is not None else _memory_download_limit)
+        pre_load_config['download_file_mode'] = f'{_download_file_mode:04o}'
         pre_load_config['bot_admin_users'] = _bot_admin_users
         pre_load_config['bot_allowed_users'] = _bot_allowed_users
         pre_load_config['video_filename_default_mode'] = _video_filename_default_mode
         pre_load_config['video_filename_prompt_timeout'] = _video_filename_prompt_timeout
-        self.save_config(pre_load_config)  # v1.3.0 修复不保存配置文件时,配置文件仍然保存的问题。
+        if self.modified or pre_load_config != initial:
+            self.save_config(pre_load_config)
+        return pre_load_config
 
     def save_config(self, config: dict) -> None:
         """保存配置文件。"""
         try:
-            with open(file=self.config_path, mode='w', encoding='UTF-8') as f:
-                yaml.dump(config, f)
+            _write_yaml(self.config_path, config)
             log.info('配置文件已保存。')
         except Exception as e:
             log.error(f'保存配置文件失败,{_t(KeyWord.REASON)}:"{e}"')
@@ -690,27 +724,29 @@ class GlobalConfig(BaseConfig):
 
     def __init__(self):
         super().__init__()
-        self.default_upload_nesting = self.TEMPLATE.get('upload')
-        self.default_forward_type_nesting = self.TEMPLATE.get('forward_type')
-        self.load_config()
-        self.__check_params(self.config.copy())
-        self.download_upload: bool = self.get_nesting_config(
-            default_nesting=self.default_upload_nesting,
-            param='upload',
-            nesting_param='download_upload'
-        )
-        self.upload_delete: bool = self.get_nesting_config(
-            default_nesting=self.default_upload_nesting,
-            param='upload',
-            nesting_param='delete'
-        )
-        self.forward_type: dict = self.config.get('forward_type')
+        self.default_upload_nesting = deepcopy(self.TEMPLATE['upload'])
+        self.default_forward_type_nesting = deepcopy(self.TEMPLATE['forward_type'])
+        if not self.load_config():
+            self._update_settings()
+
+    def load_config(self) -> bool:
+        if not super().load_config():
+            return False
+        self.__check_params(deepcopy(self.config))
+        self._update_settings()
+        return True
 
     def get_nesting_config(self, default_nesting, param, nesting_param):
         return self.config.get(param, default_nesting).get(nesting_param)
 
     def save_config(self, config: dict) -> None:
         super().save_config(config)
+        self._update_settings()
+        p = '全局配置文件已重新加载。'
+        console.log(p, style='#FF4689')
+        log.info(f'{p}{self.config}')
+
+    def _update_settings(self):
         self.download_upload = self.get_nesting_config(
             default_nesting=self.default_upload_nesting,
             param='upload',
@@ -722,9 +758,6 @@ class GlobalConfig(BaseConfig):
             nesting_param='delete'
         )
         self.forward_type: dict = self.config.get('forward_type')
-        p = '全局配置文件已重新加载。'
-        console.log(p, style='#FF4689')
-        log.info(f'{p}{self.config}')
 
     def __check_params(self, config: dict) -> None:
         if config is None:

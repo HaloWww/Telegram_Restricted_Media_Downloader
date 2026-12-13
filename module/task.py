@@ -7,7 +7,6 @@ import os
 import sys
 import json
 import math
-import asyncio
 
 from functools import wraps
 from typing import Union, Optional, Callable
@@ -18,9 +17,6 @@ from module import console, log
 from module.language import _t
 from module.stdio import MetaData
 from module.parser import PARSE_ARGS
-from module.path_tool import (
-    safe_delete,
-)
 from module.enums import (
     DownloadStatus,
     UploadStatus,
@@ -41,6 +37,7 @@ class DownloadTask:
             file_name: set,
             error_msg: dict
     ):
+        DownloadTask.COMPLETE_LINK.discard(link)
         DownloadTask.LINK_INFO[link] = {
             'link_type': link_type,
             'member_num': member_num,
@@ -62,9 +59,10 @@ class DownloadTask:
             if not retry or not retry.get('count') or link not in DownloadTask.LINK_INFO:
                 DownloadTask(link=link, link_type=None, member_num=0, complete_num=0, file_name=set(), error_msg={})
             res: dict = await func(self, *args, **kwargs)
-            chat_id, link_type, member_num, status, e_code = res.values()
-            if status == DownloadStatus.FAILURE:
+            if res['status'] == DownloadStatus.FAILURE:
+                e_code = res['e_code']
                 DownloadTask.set(link=link, key='error_msg', value=e_code)
+                self.bot_task_link.discard(link)
                 reason: str = e_code.get('error_msg')
                 if reason:
                     log.error(
@@ -79,8 +77,6 @@ class DownloadTask:
                         f'{_t(KeyWord.LINK)}:"{link}"{e_code.get("all_member")},'
                         f'{_t(KeyWord.STATUS)}:{_t(DownloadStatus.FAILURE)}。'
                     )
-            elif status == DownloadStatus.DOWNLOADING:
-                pass
             return res
 
         return wrapper
@@ -92,31 +88,33 @@ class DownloadTask:
             if all(i is None for i in res):
                 return None
             link, file_name = res
-            DownloadTask.add_file_name(link=link, file_name=file_name)
-            for i in DownloadTask.LINK_INFO.items():
-                compare_link: str = i[0]
-                info: dict = i[1]
-                if compare_link == link:
-                    info['complete_num'] = len(info.get('file_name'))
-            all_num: int = DownloadTask.get(link=link, key='member_num')
-            complete_num: int = DownloadTask.get(link=link, key='complete_num')
-            if all_num == complete_num:
+            info = DownloadTask.LINK_INFO[link]
+            info['file_name'].add(file_name)
+            info['complete_num'] = len(info['file_name'])
+            if info['member_num'] == info['complete_num']:
+                self.bot_task_link.discard(link)
+                if link in DownloadTask.COMPLETE_LINK:
+                    return res
                 console.log(
                     f'{_t(KeyWord.DOWNLOAD_TASK)}'
                     f'{_t(KeyWord.LINK)}:"{link}",'
                     f'{_t(KeyWord.STATUS)}:{_t(DownloadStatus.SUCCESS)}。'
                 )
-                DownloadTask.LINK_INFO.get(link)['error_msg'] = {}
+                info['error_msg'] = {}
                 DownloadTask.COMPLETE_LINK.add(link)
-                self.bot_task_link.discard(link)
-                self.create_background_task(self.done_notice(f'"{link}"下载完成。', link=link))
+                self.create_background_task(self.done_notice(
+                    f'"{link}"下载完成。', chat_id=info.get('request_user_id'), link=link))
             return res
 
         return wrapper
 
     @staticmethod
-    def add_file_name(link, file_name):
-        DownloadTask.LINK_INFO.get(link).get('file_name').add(file_name)
+    def snapshot() -> dict:
+        """Copy mutable link records before a report runs on a worker thread."""
+        return {
+            link: dict(info, file_name=info['file_name'].copy(), error_msg=info['error_msg'].copy())
+            for link, info in DownloadTask.LINK_INFO.items()
+        }
 
     @staticmethod
     def get(link: str, key: str) -> Union[str, int, set, dict, None]:
@@ -148,9 +146,10 @@ class UploadTask:
             status: Union[UploadStatus, str],
             error_msg: Union[str, None] = None,
             with_delete: bool = False,
-            media_group: Optional[asyncio.Task] = None,
+            media_group_id: Optional[int] = None,
             message_id: Optional[int] = None,
-            send_as_media_group: bool = False
+            send_as_media_group: bool = False,
+            request_user_id: Optional[int] = None
     ):
         UploadTask.TASKS.add(self)
         UploadTask.TASK_COUNTER += 1
@@ -164,8 +163,9 @@ class UploadTask:
         self.error_msg: Union[str, None] = error_msg
         self.with_delete: bool = with_delete
         self.file_total_parts = int(math.ceil(file_size / UploadTask.PART_SIZE))
-        self.__media_group: asyncio.Task = media_group
+        self.media_group_id = media_group_id
         self.message_id: Optional[int] = message_id
+        self.request_user_id = request_user_id
         self.send_as_media_group: bool = send_as_media_group
         self.sha256: str = ''  # Computed off the event loop before uploading.
         self.prompt: str = ''
@@ -190,11 +190,7 @@ class UploadTask:
                                 f'{_t(KeyWord.STATUS)}:{_t(UploadStatus.UPLOADING)}。'
                             )
                         elif value == UploadStatus.SUCCESS:
-                            more = ''
-                            if self.send_as_media_group:
-                                more += f'(等待所有媒体上传完成以媒体组发送)'
-                            if self.with_delete:
-                                more += '(本地文件已删除)'
+                            more = '(等待媒体组发送)' if self.media_group_id and self.send_as_media_group else ''
                             console.log(
                                 f'{_t(KeyWord.UPLOAD_TASK)}'
                                 f'{_t(KeyWord.CHANNEL)}:"{self.chat_id}",'
@@ -202,9 +198,8 @@ class UploadTask:
                                 f'{_t(KeyWord.SIZE)}:{MetaData.suitable_units_display(self.file_size)},'
                                 f'{_t(KeyWord.STATUS)}:{_t(UploadStatus.SUCCESS)}{more}。',
                             )
-                            self.notice(f'"{self.file_path}" ⬆️ "{self.chat_id}"上传完成。\n{more}')
                         elif value == UploadStatus.SENT:
-                            pass
+                            self.notice(f'"{self.file_path}" ⬆️ "{self.chat_id}"发送完成。')
                         elif value == UploadStatus.FAILURE:
                             log.error(
                                 f'{_t(KeyWord.UPLOAD_TASK)}'
@@ -215,48 +210,27 @@ class UploadTask:
                                 f'{_t(KeyWord.STATUS)}:{_t(str(value))}。'
                             )
                             self.notice(f'"{self.file_path}" ⬆️ "{self.chat_id}"上传失败。')
-                    elif name == 'chat_id':
-                        if value:
-                            self.upload_manager_path: str = os.path.join(
-                                UploadTask.DIRECTORY_NAME,
-                                f'{self.sha256}.json'
-                            )
-                        os.makedirs(os.path.dirname(self.upload_manager_path), exist_ok=True)
-                        self.load_json()
                     elif name == 'prompt':
                         self.notice(self.prompt)
 
             else:
                 super().__setattr__(name, value)
 
-    @property
-    def is_media_group(self) -> bool:
-        if self.__media_group:
-            return True
-        return False
-
-    async def get_media_group(self) -> pyrogram.types.List:
-        if self.is_media_group:
-            return await self.__media_group
-
     def notice(self, message: str):
-        if isinstance(self.NOTIFY, Callable):
-            asyncio.create_task(
-                self.NOTIFY(
-                    message
-                )
-            )
+        if self.NOTIFY:
+            self.NOTIFY(message, self.request_user_id)
 
     @property
     def complete_task(self) -> int:
         complete = []
         for task in UploadTask.TASKS:
-            if task.status == UploadStatus.SUCCESS:
+            if task.status in (UploadStatus.SUCCESS, UploadStatus.SENT):
                 complete.append(task)
         return len(complete)
 
     def save_json(self):
-        with open(file=self.upload_manager_path, mode='w', encoding='UTF-8') as f:
+        temp = self.upload_manager_path + '.tmp'
+        with open(file=temp, mode='w', encoding='UTF-8') as f:
             json.dump(
                 obj={
                     'file_id': self.file_id,
@@ -265,77 +239,43 @@ class UploadTask:
                     'file_total_parts': self.file_total_parts
                 },
                 fp=f,
-                ensure_ascii=False,
-                indent=4
+                ensure_ascii=False
             )
+        os.replace(temp, self.upload_manager_path)
 
-    def load_json(self):
-        if not os.path.exists(self.upload_manager_path):
-            self.save_json()
-            return
-        with open(file=self.upload_manager_path, mode='r', encoding='UTF-8') as f:
-            _json: dict = {}
-            try:
-                _json = json.load(f)
-            except Exception as e:
-                log.info(f'UploadManager的json内容可能为空,即将重新生成,{_t(KeyWord.REASON)}:"{e}"')
-                safe_delete(self.upload_manager_path)
-                self.save_json()
-        self.file_id = _json.get('file_id', self.file_id)
-        self.file_size = _json.get('file_size', self.file_size)
-        self.file_part = _json.get('file_part', self.file_part)
-        self.file_total_parts = _json.get('file_total_parts', self.file_total_parts)
+    def load_json(self, directory):
+        os.makedirs(directory, exist_ok=True)
+        self.upload_manager_path = os.path.join(directory, f'{self.sha256}.json')
+        try:
+            with open(self.upload_manager_path, encoding='UTF-8') as f:
+                state = json.load(f)
+            if (isinstance(state, dict) and state.get('file_size') == self.file_size
+                    and state.get('file_total_parts') == self.file_total_parts
+                    and isinstance(state.get('file_id'), int) and isinstance(state.get('file_part'), list)):
+                self.file_id = state['file_id']
+                self.file_part = state['file_part']
+                return
+        except (FileNotFoundError, ValueError):
+            pass
+        self.save_json()
 
     def update_file_part(self, file_part: int):
         if file_part not in self.file_part and file_part < self.file_total_parts:
             self.file_part.append(file_part)
             self.save_json()
 
-    @staticmethod
-    def has_pending_media_group_tasks() -> bool:
-        """检查是否还有IDLE或UPLOADING状态且属于媒体组的任务。"""
-        for task in UploadTask.TASKS:
-            if task.status in (UploadStatus.PENDING, UploadStatus.UPLOADING) and task.is_media_group:
-                return True
-        return False
-
-    @staticmethod
-    def get_media_group_task_count(message_ids: set) -> int:
-        """获取指定media_group_id和message_ids列表中已创建的UploadTask数量。
-
-        Args:
-            message_ids: 需要检查的message_id集合。
-
-        Returns:
-            int: 已创建的UploadTask数量(排除已发送的任务)。
-        """
-        if not message_ids:
-            return 0
-
-        count = 0
-        for task in UploadTask.TASKS:
-            if task.message_id in message_ids and task.status != UploadStatus.SENT:
-                count += 1
-
-        return count
-
     def get_missing_parts(self) -> list:
         """获取缺失的分片索引。"""
-        valid_parts = []
+        valid_parts = set()
         for part in self.file_part:
-            if isinstance(part, int) and 0 <= part < self.file_total_parts and part not in valid_parts:
-                valid_parts.append(part)
+            if isinstance(part, int) and 0 <= part < self.file_total_parts:
+                valid_parts.add(part)
             else:
                 log.info(f'过滤无效分片索引:{part}(有效范围:0-{self.file_total_parts - 1})。')
 
         if len(valid_parts) != len(self.file_part):
-            self.file_part = valid_parts
+            self.file_part = sorted(valid_parts)
             self.save_json()
             log.info(f'清理后的分片索引:{valid_parts}。')
 
-        all_parts = set(range(self.file_total_parts))
-        uploaded_parts = set(valid_parts)
-        missing_parts = sorted(list(all_parts - uploaded_parts))
-
-        log.info(f'总需分片:{all_parts},已上传:{uploaded_parts},缺失:{missing_parts}。')
-        return missing_parts
+        return [part for part in range(self.file_total_parts) if part not in valid_parts]

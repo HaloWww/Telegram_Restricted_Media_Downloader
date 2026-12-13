@@ -69,7 +69,7 @@ read_input_history(history_path=INPUT_HISTORY_PATH, max_record_len=MAX_RECORD_LE
 # 配置日志输出到文件
 LOG_PATH = os.path.join(APPDATA_PATH, f'{SOFTWARE_SHORT_NAME}_LOG.log')
 MAX_LOG_SIZE = 200 * 1024 * 1024  # 200MB
-BACKUP_COUNT = 0  # 不保留日志文件。
+BACKUP_COUNT = 1  # 保留上一份日志，避免超过上限后持续追加。
 LINK_PREVIEW_OPTIONS = LinkPreviewOptions(is_disabled=True)
 LOG_FORMAT = '%(name)s:%(funcName)s:%(lineno)d - %(message)s'
 FILE_LOG_LEVEL: int = logging.INFO
@@ -168,6 +168,7 @@ links: D:\path\where\your\link\files\save\content.txt # 链接地址写法如下
 max_retries:
   download: 5 # 最大的下载任务的重试次数。
   upload: 3 # 最大的上传任务的重试次数。
+download_file_mode: '0777' # 下载完成后的文件权限,使用八进制字符串。
 memory_download_limit: 0 # 内存下载容量上限(MB),0表示关闭;小于等于该大小的文件优先直接在内存中下载。
 video_filename_default_mode: new # 视频命名选择超时后的默认逻辑。支持:new,old。
 video_filename_prompt_timeout: 5 # 视频命名选择等待秒数,0表示不等待并直接使用默认逻辑。

@@ -265,7 +265,7 @@ class DownloadFileName:
 
     @staticmethod
     def __timed_input(prompt: str, timeout: int) -> str:
-        if timeout <= 0 or not sys.stdin.isatty():
+        if timeout <= 0 or not sys.stdin or not sys.stdin.isatty():
             return ''
         console.print(prompt, end='')
         if sys.platform == 'win32':
@@ -394,7 +394,7 @@ class DownloadFileName:
         """处理文档文件的文件名。"""
         try:
             document_obj = getattr(self.message, self.download_type)
-            _mime_type = getattr(document_obj, 'mime_type')
+            _mime_type = getattr(document_obj, 'mime_type', None) or 'application/octet-stream'
             if 'video' in _mime_type:
                 return self.get_video_filename()
             elif 'image' in _mime_type:
@@ -417,7 +417,7 @@ class DownloadFileName:
         try:
             origin_extension = None
             media_obj = getattr(self.message, self.download_type)
-            _mime_type = getattr(media_obj, 'mime_type')
+            _mime_type = getattr(media_obj, 'mime_type', None) or 'application/octet-stream'
             _origin_file_name = getattr(media_obj, 'file_name', None)
 
             if _origin_file_name:

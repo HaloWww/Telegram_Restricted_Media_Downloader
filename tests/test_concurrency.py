@@ -13,11 +13,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 with patch.object(sys, 'argv', ['trmd-tests']):
     import pyrogram
     from pyrogram.errors import FloodWait
-    from module.bot import Bot
+    from module.bot import Bot, CallbackData
     from module.client import TelegramRestrictedMediaDownloaderClient as Client
     from module.client import TelegramRestrictedMediaDownloaderSession as Session
     from module.downloader import TelegramRestrictedMediaDownloader as Downloader
-    from module.enums import DownloadStatus, DownloadType, LinkType
+    from module.enums import BotCallbackText, DownloadStatus, DownloadType, LinkType
     from module.task import DownloadTask
     from module.uploader import TelegramUploader
 
@@ -157,6 +157,50 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.d.app.current_task_num, 2)
         self.assertEqual(len(self.d.pending_download_tasks), 4)
 
+    async def test_prompt_is_bound_to_owner_and_message_and_used_once(self):
+        prompts = CallbackData()
+        prompts.remember(1, 100, link='first')
+        prompts.remember(1, 101, link='second')
+        prompts.remember(2, 100, link='third')
+        query = self.callback(user=3)
+        query.message.id = 100
+        self.assertIsNone(prompts.take(query))
+        query.from_user.id = 1
+        self.assertEqual(prompts.take(query)['link'], 'first')
+        self.assertIsNone(prompts.take(query))
+        query.message.id = 101
+        self.assertEqual(prompts.take(query)['link'], 'second')
+        query.from_user.id = 2
+        query.message.id = 100
+        self.assertEqual(prompts.take(query)['link'], 'third')
+
+    async def test_failed_chat_prompt_can_retry_and_stale_buttons_are_ignored(self):
+        self.d.download_chat_filter = {}
+        self.d.user = MagicMock()
+        msg = self.message(7, user=1)
+        msg.text = '/download_chat https://t.me/example/1'
+        client = SimpleNamespace(send_message=AsyncMock(side_effect=[TimeoutError, SimpleNamespace(id=24)]))
+        with patch.object(BotCallbackText, 'DOWNLOAD_CHAT_ID', 'download_chat_id'), \
+                patch('module.bot.parse_link', AsyncMock(return_value={'chat_id': -100123})):
+            with self.assertRaises(TimeoutError):
+                await self.d.get_download_chat_link_from_bot(client, msg)
+            self.assertFalse(self.d.download_chat_filter)
+            await self.d.get_download_chat_link_from_bot(client, msg)
+            self.assertIn('-100123', self.d.download_chat_filter)
+            query = self.callback(user=1)
+            query.data = BotCallbackText.DOWNLOAD_CHAT_ID_CANCEL
+            query.answer = query.message.reply_text = AsyncMock()
+            query.message.id = 23
+            await self.d.callback_data(client, query)
+            self.assertIn('-100123', self.d.download_chat_filter)
+            query.message.id, query.message.text = 24, 'cancel'
+            self.d.keyword_handler = None
+            self.d.adding_keywords = set()
+            await self.d.callback_data(client, query)
+            self.assertFalse(self.d.download_chat_filter)
+            self.assertEqual(BotCallbackText.DOWNLOAD_CHAT_ID, 'download_chat_id')
+            await self.drain()
+
     async def test_dispatcher_handler_returns_while_work_waits(self):
         gate = asyncio.Event()
         async def work(client, update):
@@ -177,7 +221,9 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             2, LinkType.SINGLE, 'album', members, {'id': -1, 'count': 0}, request_message=members[0])
         await self.until(lambda: len(self.d.active_download_tasks) == 2)
         self.assertEqual(len(self.d.pending_download_tasks), 1)
-        self.assertEqual(len(self.d.background_tasks), 3)
+        tracked = [*self.d.active_download_tasks.values(), *self.d.pending_download_tasks.values()]
+        self.assertSetEqual({info['task'] for info in tracked},
+                            {task for task in self.d.background_tasks if not task.done()})
 
     async def test_preparation_error_does_not_leak_slots_or_memory(self):
         self.d.app.memory_download_limit_bytes = 100
@@ -451,6 +497,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             release.wait(2)
             return 'digest'
         upload = TelegramUploader.__new__(TelegramUploader)
+        upload.slots = asyncio.Semaphore(1)
         upload.is_premium = False
         upload_task = SimpleNamespace(file_path=str(target), sha256='', chat_id=None)
         with patch('module.uploader.calc_sha256', checksum):
